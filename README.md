@@ -12,6 +12,7 @@
 | `supabase/` | 数据库迁移、示例模型、测试桩 |
 | `ai-gateway/` | Go 网关 |
 | `client/` | Flutter 客户端 |
+| `deploy/` | Docker Compose 与 Nginx 配置 |
 
 1. **数据库**：按 2.4 节执行迁移（`magpie` 项目已执行完毕）。
 2. **首个管理员**：在客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
@@ -354,29 +355,14 @@ lib/
 
 ### 5.1 Nginx 反向代理（关键：关闭缓冲）
 
-```nginx
-server {
-    listen 443 ssl;
-    http2 on;
-    client_max_body_size 4m;
-    server_name ai-gateway.your-team.com;
+配置文件：[`deploy/nginx.conf`](deploy/nginx.conf)（替换其中的域名与证书路径）。关键是 `proxy_buffering off`，否则 SSE 会被攒成一整块才下发。
 
-    ssl_certificate     /etc/letsencrypt/live/ai-gateway.your-team.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/ai-gateway.your-team.com/privkey.pem;
+网关用 Docker Compose 启动，只监听本机 8080 端口：
 
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Connection "";
-
-        proxy_buffering off;
-        proxy_cache off;
-        proxy_read_timeout 300s;
-    }
-}
+```bash
+cp ai-gateway/.env.example ai-gateway/.env   # 填写后再启动，PORT 保持 8080
+docker compose -f deploy/docker-compose.yml up -d --build
+curl http://127.0.0.1:8080/health
 ```
 
 ### 5.2 验收检查清单
