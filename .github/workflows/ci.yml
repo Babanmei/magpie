@@ -1,0 +1,87 @@
+name: CI
+on: [push]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: ai-gateway
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ai-gateway/go.mod
+          cache-dependency-path: ai-gateway/go.sum
+      - run: test -z "$(gofmt -l .)" && go vet ./...
+      - run: go test -race ./...
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      - name: Start with Docker Compose
+        working-directory: .
+        run: |
+          cat > ai-gateway/.env <<EOF
+          PORT=8080
+          KEY_ENCRYPTION_MASTER_KEY=$(openssl rand -base64 32)
+          SUPABASE_URL=https://example.supabase.co
+          SUPABASE_SERVICE_ROLE_KEY=ci
+          DATABASE_URL=postgres://postgres:postgres@172.17.0.1:5432/smoke?sslmode=disable
+          EOF
+          psql() { docker run --rm -i --network host -e PGPASSWORD=postgres postgres:17 psql -v ON_ERROR_STOP=1 -h localhost -U postgres "$@"; }
+          psql -c 'create database smoke'
+          cat supabase/tests/stub.sql supabase/migrations/*.sql supabase/seed.sql | psql -q -d smoke
+          docker compose -f deploy/docker-compose.yml up -d --build
+          if ! curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/health; then
+            echo "::error title=compose::$(docker compose -f deploy/docker-compose.yml logs --tail 10 | tr '\n' ' ')"
+            exit 1
+          fi
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/models)" = 401
+      - name: Check Nginx config
+        working-directory: .
+        run: |
+          d=$RUNNER_TEMP/certs/live/ai-gateway.your-team.com && mkdir -p "$d"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=ci -keyout "$d/privkey.pem" -out "$d/fullchain.pem"
+          docker run --rm -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" -v "$RUNNER_TEMP/certs:/etc/letsencrypt:ro" nginx:stable nginx -t
+
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      # 失败时把日志写成注解，在提交页面即可看到原因
+      - name: Analyze, test and build
+        run: |
+          run() {
+            if ! "$@" > /tmp/log 2>&1; then
+              cat /tmp/log
+              msg=$(grep -vE '^\s*(info|Downloading|Resolving)' /tmp/log | tail -c 3500 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+              echo "::error title=$1 $2::$msg"
+              return 1
+            fi
+            cat /tmp/log
+          }
+          failed=0
+          run flutter pub get || exit 1
+          run flutter analyze --no-fatal-infos || failed=1
+          run flutter test || failed=1
+          run flutter build web --release || failed=1
+          exit $failed

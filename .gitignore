@@ -1,0 +1,6 @@
+.env
+app/env.json
+*.log
+ai-gateway/bin/
+.DS_Store
+.idea/

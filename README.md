@@ -5,6 +5,45 @@
 
 ---
 
+## 0. 快速开始
+
+| 目录 | 内容 |
+| :--- | :--- |
+| `supabase/` | 数据库迁移、示例模型、测试桩 |
+| `ai-gateway/` | Go 网关 |
+| `client/` | Flutter 客户端 |
+| `deploy/` | Docker Compose 与 Nginx 配置 |
+
+1. **数据库**：按 2.4 节执行迁移（`magpie` 项目已执行完毕）。
+2. **首个管理员**：在客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
+   ```sql
+   update public.profiles set is_active = true, role = 'admin' where email = '你的邮箱';
+   ```
+   之后的成员由管理员在客户端“成员”页开通。
+3. **网关**：
+   ```bash
+   cd ai-gateway
+   cp .env.example .env            # 按注释填写
+   set -a; . ./.env; set +a
+   go run ./cmd/server
+   ```
+4. **客户端**：
+   ```bash
+   cd client
+   flutter create . --platforms=macos,windows,linux,android,ios   # 首次：生成原生工程，不会覆盖已有代码
+   cp env.example.json env.json                                   # 填写 publishable key 与网关地址
+   flutter run --dart-define-from-file=env.json
+   ```
+   - macOS 需在两个 `*.entitlements` 中加入 `com.apple.security.network.client` 和 `com.apple.security.files.user-selected.read-write`。
+   - Web 需把页面来源加入网关的 `ALLOWED_ORIGINS`，例如 `flutter run -d chrome --web-port 3000` 对应 `http://localhost:3000`。
+5. 管理员登录后，在“Key 池”页录入厂商 Key，即可开始对话。
+
+**测试**：`cd ai-gateway && TEST_DATABASE_URL=postgres://... go test ./...`（需要可建库的 PostgreSQL 17，不设置则跳过端到端测试）；`cd client && flutter test`。
+
+设计审核中发现的问题与修订见 [docs/design-review.md](docs/design-review.md)。
+
+---
+
 ## 1. 整体架构与职责划分
 
 ```text
@@ -15,10 +54,10 @@
   ├── 4. 发起对话请求：携带 Supabase JWT 请求 Go 网关 (统一 SSE 事件流)
   └── 5. (可选) 本地文件执行器：仅在授权工作区目录内执行 read/write/list 工具调用
             │
-            ▼  HTTPS / SSE (统一内部事件: delta / tool_call / usage / done / error)
+            ▼  HTTPS / SSE (统一事件: start / delta / tool_call / done / error)
 [Go 多模型网关中间件 (Gin + pgx/v5)]
-  ├── JWT 鉴权：校验 Supabase Access Token，提取 auth.uid() 作为 user_id
-  ├── 配额与归属校验：检查 profiles.is_active、当月剩余 Token、conversation 归属权
+  ├── JWT 鉴权：JWKS（ES256/RS256）或旧版 HS256，提取 auth.uid() 作为 user_id
+  ├── 配额与归属校验：检查 is_active、剩余额度（含进行中请求的预占）、conversation 归属权
   ├── 模型注册与路由：查 model_pricing 确定 provider 与能力边界
   ├── Provider Adapter 层 (统一 LLMProvider 接口)
   │     ├── AnthropicAdapter  ──▶ Claude Messages API
@@ -34,237 +73,59 @@
 ### 核心安全原则
 1. **Key 绝不下发客户端**：所有厂商的 API Key 与 Supabase `SERVICE_ROLE_KEY` 仅保存在后端；数据库中的 `provider_keys.api_key_encrypted` 使用 AES-GCM 加密存储。
 2. **计账权收归服务端**：客户端不可写 `usage_logs` 或修改 `profiles.tokens_used_month`，所有 Token 消耗均以各厂商 API 响应的 `usage` 为准。
-3. **默认最小权限**：Supabase 所有业务表开启 RLS（Row Level Security），`provider_keys` 对普通用户完全不可见。
+3. **默认最小权限**：所有业务表开启 RLS 并显式收回默认 GRANT；`provider_keys` 对任何客户端角色都不可见。
+4. **默认不开通**：新注册账号 `is_active = false`，管理员开通后才能使用。
+5. **聊天内容私有**：管理员只能看用量流水，不能通过客户端读取成员的聊天内容。
+6. **不信任客户端输入**：网关连接会绕过 RLS，因此附件路径、会话归属、工具调用 ID 都在服务端逐一校验。
 
 ---
 
 ## 2. 第一步：Supabase 数据库与存储配置
 
-登录 Supabase Dashboard → **SQL Editor**，依次执行以下 SQL。
+以 `supabase/migrations/` 中的文件为唯一来源，此处只说明设计。
 
-### 2.1 建表与索引
+### 2.1 数据表（`*_schema.sql`）
 
-```sql
--- 1. 团队成员档案与配额表（与 auth.users 一一对应）
-create table public.profiles (
-  id uuid primary key references auth.users(id) on delete cascade,
-  email text not null,
-  display_name text not null default '',
-  role text not null default 'member' check (role in ('admin', 'member')),
-  monthly_token_limit bigint not null default 5000000,
-  tokens_used_month bigint not null default 0,
-  billing_month text not null default to_char(now() at time zone 'UTC', 'YYYY-MM'),
-  is_active boolean not null default true,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
+| 表 | 说明 |
+| :--- | :--- |
+| `profiles` | 成员档案与配额。`tokens_used_month` 只对 `billing_month` 有效，跨月由网关惰性重置 |
+| `model_pricing` | 模型、能力、上下文窗口与定价。`upstream_model` 可把展示名映射到厂商真实模型名 |
+| `provider_keys` | 加密的 Key 池。`id` 由网关生成并参与加密，密文挪到别的行会解密失败 |
+| `conversations` | 会话 |
+| `messages` | 统一消息结构。按 `seq` 排序；`status` 区分完整 / 已停止 / 中断；`tool_results` 保存工具结果 |
+| `chat_requests` | 每次生成一行，同时充当幂等键、会话互斥锁和配额预占 |
+| `usage_logs` | 计费流水。`request_id` 唯一，不会重复记账；成员、Key 或会话删除后账目仍保留 |
 
--- 新用户注册时自动创建 profiles 记录
-create or replace function public.handle_new_user()
-returns trigger
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  insert into public.profiles (id, email, display_name)
-  values (
-    new.id,
-    coalesce(new.email, ''),
-    coalesce(new.raw_user_meta_data->>'display_name', split_part(coalesce(new.email, ''), '@', 1))
-  );
-  return new;
-end;
-$$;
+**计费口径**
+- 四类 Token 互不重叠：`input_tokens` 不含缓存命中和缓存写入。
+- 计费 Token = ⌈四类之和 × `credit_multiplier`⌉，从 `monthly_token_limit` 中扣除。
+- 成本 = ⌈Σ(各类 Token × 单价) / 1,000,000⌉ 微美元。
+- 账期按 UTC 自然月划分。
 
-drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute procedure public.handle_new_user();
+### 2.2 行级安全（`*_rls.sql`）
 
--- 2. 模型注册与统一定价表（客户端通过 GET /v1/models 读取启用列表）
-create table public.model_pricing (
-  model text primary key, -- 例如: claude-sonnet-4-5, gpt-4.1, gemini-2.5-pro
-  provider text not null check (provider in ('anthropic', 'openai', 'google')),
-  display_name text not null,
-  supports_image boolean not null default true,
-  supports_pdf boolean not null default true,
-  supports_tools boolean not null default true,
-  max_output_tokens integer not null default 8192,
-  -- 统一用微美元 / 1M Tokens 存储，避免浮点误差 (1 USD = 1,000,000 micro_usd)
-  input_micro_usd_per_1m bigint not null default 0,
-  output_micro_usd_per_1m bigint not null default 0,
-  cache_read_micro_usd_per_1m bigint not null default 0,
-  cache_write_micro_usd_per_1m bigint not null default 0,
-  credit_multiplier numeric(6,2) not null default 1.00,
-  sort_order integer not null default 100,
-  is_enabled boolean not null default true,
-  updated_at timestamptz not null default now()
-);
+| 表 | 客户端权限 |
+| :--- | :--- |
+| `profiles` | 读自己（admin 读全部）；只能改自己的 `display_name` |
+| `model_pricing` | 已开通成员读启用的模型 |
+| `provider_keys` | 无 |
+| `conversations` | 本人增删改查；未开通者不能新建 |
+| `messages` / `chat_requests` | 本人只读 |
+| `usage_logs` | 本人只读（admin 读全部） |
 
--- 3. 多厂商 Key 池管理表（仅服务端 service_role 可访问，绝不对客户端开放）
-create table public.provider_keys (
-  id uuid primary key default gen_random_uuid(),
-  provider text not null check (provider in ('anthropic', 'openai', 'google')),
-  label text not null, -- 例如: anthropic-main-1, openai-backup-2
-  api_key_encrypted text not null, -- Go 服务端 AES-GCM 加密后的密文
-  base_url text, -- 可选：自定义兼容端点或中转地址
-  proxy_url text, -- 可选：按 Key 绑定的独立出口代理
-  priority integer not null default 10, -- 越小优先级越高
-  weight integer not null default 1, -- 同优先级轮询权重
-  rpm_limit integer, -- 可选：单 Key 限流参考
-  status text not null default 'active' check (status in ('active', 'disabled', 'exhausted')),
-  cooldown_until timestamptz, -- 触发 429/临时故障时的冷却截止时间
-  last_error text,
-  last_used_at timestamptz,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index idx_provider_keys_lookup on public.provider_keys(provider, status, priority);
+### 2.3 附件存储（`*_storage.sql`）
 
--- 4. 会话表（归属个人）
-create table public.conversations (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.profiles(id) on delete cascade,
-  title text not null default '新对话',
-  model text not null references public.model_pricing(model),
-  system_prompt text,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index idx_conversations_user_updated on public.conversations(user_id, updated_at desc);
+私有桶 `chat-attachments`，单文件上限 20MB，只接受 PNG / JPEG / WebP / PDF（三家厂商的交集）。路径为 `{user_id}/{conversation_id}/{filename}`，两级都会校验归属。
 
--- 5. 消息表（统一内部结构，切模型时不污染原厂专有块）
-create table public.messages (
-  id uuid primary key default gen_random_uuid(),
-  conversation_id uuid not null references public.conversations(id) on delete cascade,
-  user_id uuid not null references public.profiles(id) on delete cascade,
-  role text not null check (role in ('user', 'assistant', 'tool')),
-  model text, -- assistant 消息记录实际生成使用的模型
-  content_text text not null default '',
-  -- 附件元数据: [{"path":"uid/cid/a.png","mime_type":"image/png","name":"a.png","kind":"image"}]
-  attachments jsonb not null default '[]'::jsonb,
-  -- 工具调用信息 (可选，用于本地文件 Tool Use)
-  tool_calls jsonb not null default '[]'::jsonb,
-  input_tokens integer not null default 0,
-  output_tokens integer not null default 0,
-  cache_read_tokens integer not null default 0,
-  cache_creation_tokens integer not null default 0,
-  created_at timestamptz not null default now()
-);
-create index idx_messages_conv_created on public.messages(conversation_id, created_at asc);
-create index idx_messages_user_created on public.messages(user_id, created_at desc);
+### 2.4 执行迁移
 
--- 6. Token 计量与对账流水表（支持按人、模型、Provider、Key 四维对账）
-create table public.usage_logs (
-  id bigserial primary key,
-  user_id uuid not null references public.profiles(id) on delete cascade,
-  conversation_id uuid references public.conversations(id) on delete set null,
-  message_id uuid references public.messages(id) on delete set null,
-  provider text not null,
-  model text not null,
-  provider_key_id uuid references public.provider_keys(id) on delete set null,
-  input_tokens integer not null default 0,
-  output_tokens integer not null default 0,
-  cache_read_tokens integer not null default 0,
-  cache_creation_tokens integer not null default 0,
-  cost_micro_usd bigint not null default 0,
-  billing_month text not null default to_char(now() at time zone 'UTC', 'YYYY-MM'),
-  created_at timestamptz not null default now()
-);
-create index idx_usage_logs_user_month on public.usage_logs(user_id, billing_month);
-create index idx_usage_logs_provider_month on public.usage_logs(provider, billing_month);
-create index idx_usage_logs_month on public.usage_logs(billing_month);
+```bash
+supabase link --project-ref <project-ref>
+supabase db push
+psql "$DATABASE_URL" -f supabase/seed.sql   # 示例模型，价格请自行核对
 ```
 
-### 2.2 行级安全策略（RLS）
-
-```sql
-alter table public.profiles enable row level security;
-alter table public.model_pricing enable row level security;
-alter table public.provider_keys enable row level security;
-alter table public.conversations enable row level security;
-alter table public.messages enable row level security;
-alter table public.usage_logs enable row level security;
-
--- 判断当前用户是否为 admin
-create or replace function public.is_admin()
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select exists (
-    select 1 from public.profiles
-    where id = auth.uid() and role = 'admin'
-  );
-$$;
-
--- profiles: 自己可读，admin 可读全部
-create policy "profiles_select_own_or_admin"
-  on public.profiles for select
-  using (id = auth.uid() or public.is_admin());
-
--- model_pricing: 已登录用户可查看启用的模型列表（用于下拉菜单）
-create policy "model_pricing_select_authenticated"
-  on public.model_pricing for select
-  to authenticated
-  using (is_enabled = true or public.is_admin());
-
--- provider_keys: 不创建任何普通用户策略，默认拒绝一切客户端访问（仅服务端 service_role 可读写）
-
--- conversations: 仅本人可增删改查
-create policy "conversations_all_own"
-  on public.conversations for all
-  using (user_id = auth.uid())
-  with check (user_id = auth.uid());
-
--- messages: 仅本人或 admin 可读，本人可删
-create policy "messages_select_own"
-  on public.messages for select
-  using (user_id = auth.uid() or public.is_admin());
-
-create policy "messages_delete_own"
-  on public.messages for delete
-  using (user_id = auth.uid());
-
--- usage_logs: 本人查自己流水，admin 查全队
-create policy "usage_logs_select_own_or_admin"
-  on public.usage_logs for select
-  using (user_id = auth.uid() or public.is_admin());
-```
-
-### 2.3 Supabase Storage 存储桶配置
-
-1. 在 Dashboard → **Storage** 创建私有桶：`chat-attachments`（关闭 Public）。
-2. 添加按 `{user_id}/{conversation_id}/{filename}` 隔离的策略：
-
-```sql
-create policy "attachments_upload_own_folder"
-  on storage.objects for insert
-  to authenticated
-  with check (
-    bucket_id = 'chat-attachments'
-    and (storage.foldername(name))[1] = auth.uid()::text
-  );
-
-create policy "attachments_select_own_folder"
-  on storage.objects for select
-  to authenticated
-  using (
-    bucket_id = 'chat-attachments'
-    and (storage.foldername(name))[1] = auth.uid()::text
-  );
-
-create policy "attachments_delete_own_folder"
-  on storage.objects for delete
-  to authenticated
-  using (
-    bucket_id = 'chat-attachments'
-    and (storage.foldername(name))[1] = auth.uid()::text
-  );
-```
+也可以在 SQL Editor 中按文件名顺序依次执行。团队内部使用时，建议在 Authentication 设置中关闭公开注册，改用邀请。
 
 ---
 
@@ -279,11 +140,13 @@ ai-gateway/
 │   ├── config/config.go          # 环境变量加载
 │   ├── crypto/aes.go             # provider_keys AES-GCM 加解密
 │   ├── middleware/auth.go        # Supabase JWT 验签中间件
-│   ├── db/store.go               # PostgreSQL (pgxpool) 读写与事务记账
+│   ├── db/store.go               # 成员、模型、Key、用量查询
+│   ├── db/chat.go                # 生成的开始 / 结束事务、历史整理、计费
 │   ├── keypool/pool.go           # 多 Key 池缓存、轮询/权重选择、429 自动冷却
 │   ├── llm/
-│   │   ├── types.go              # 统一 Message / Attachment / Tool / StreamEvent 定义
-│   │   ├── provider.go           # LLMProvider 接口定义
+│   │   ├── provider.go           # 统一类型与 LLMProvider 接口定义
+│   │   ├── transport.go          # HTTP / SSE / 错误分类公共逻辑
+│   │   ├── tools.go              # 允许启用的客户端本地工具
 │   │   ├── anthropic.go          # Claude Messages API 适配器
 │   │   ├── openai.go             # OpenAI API 适配器
 │   │   └── gemini.go             # Google Gemini API 适配器
@@ -291,7 +154,7 @@ ai-gateway/
 │   └── handler/
 │       ├── models.go             # GET /v1/models
 │       ├── chat.go               # POST /v1/chat/stream
-│       └── admin.go              # GET /v1/admin/usage、Key 池管理接口
+│       └── admin.go              # 用量、Key 池、成员、模型管理接口
 ├── .env.example
 ├── go.mod
 └── Dockerfile
@@ -299,77 +162,27 @@ ai-gateway/
 
 ### 3.2 环境变量配置（`.env.example`）
 
-```env
-PORT=8080
-# 用于加解密 provider_keys.api_key_encrypted 的 32 字节密钥 (Base64 或 Hex)
-KEY_ENCRYPTION_MASTER_KEY=your-32-byte-secret-key
+完整说明见 [`ai-gateway/.env.example`](ai-gateway/.env.example)。必填：`KEY_ENCRYPTION_MASTER_KEY`、`SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、`DATABASE_URL`。
 
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOi...
-SUPABASE_JWT_SECRET=your-supabase-jwt-secret
-DATABASE_URL=postgres://postgres:password@db.your-project.supabase.co:5432/postgres?sslmode=require
-
-# 默认上下文控制与冷却时间
-MAX_HISTORY_MESSAGES=20
-KEY_COOLDOWN_SECONDS=60
-```
+- 主密钥用 `openssl rand -base64 32` 生成并妥善备份，丢失后所有已录入的 Key 都无法解密。
+- `DATABASE_URL` 使用 Session pooler：Supabase 直连地址默认只有 IPv6。
 
 ### 3.3 统一协议抽象层（`internal/llm/provider.go`）
 
 所有厂商的请求与流式响应都在服务端归一化为同一套内部结构，确保 Flutter 客户端零感知：
 
+接口定义见 [`provider.go`](ai-gateway/internal/llm/provider.go)：
+
 ```go
-package llm
-
-import "context"
-
-type EventType string
-
-const (
-	EventTextDelta EventType = "delta"
-	EventToolCall  EventType = "tool_call"
-	EventUsage     EventType = "usage"
-	EventDone      EventType = "done"
-	EventError     EventType = "error"
-)
-
-type StreamEvent struct {
-	Type     EventType
-	Text     string
-	ToolCall *ToolCall
-	Usage    *Usage
-	Err      error
-}
-
-type Usage struct {
-	InputTokens         int
-	OutputTokens        int
-	CacheReadTokens     int
-	CacheCreationTokens int
-}
-
-type ChatRequest struct {
-	Model        string
-	SystemPrompt string
-	MaxTokens    int
-	Messages     []UnifiedMessage
-	Tools        []ToolDef
-}
-
-type ProviderKey struct {
-	ID       string
-	Provider string
-	APIKey   string
-	BaseURL  string
-	ProxyURL string
-}
-
-// LLMProvider：所有大模型厂商适配器必须实现此接口
 type LLMProvider interface {
 	Name() string
 	StreamChat(ctx context.Context, key ProviderKey, req ChatRequest, onEvent func(StreamEvent)) error
 }
 ```
+
+- 失败只通过返回值 `*UpstreamError` 表达，带有错误类别（`auth` / `quota` / `rate_limit` / `server` / `request`），由此决定冷却与重试。
+- `usage` 事件只在服务端内部使用，结果随 `done` 下发。
+- 流在厂商规定的结束标志之前断开，一律视为失败，不会当成正常完成。
 
 ### 3.4 多 Key 池与故障转移逻辑（`internal/keypool/pool.go`）
 
@@ -377,34 +190,56 @@ type LLMProvider interface {
 2. **选 Key 策略（`Pick(provider, excludeIDs)`）**：
    - 过滤掉 `cooldown_until > now()` 或已在 `excludeIDs` 中的 Key。
    - 按 `priority` 升序分组，在最高可用优先级内按 `weight` 做加权轮询。
-3. **首包前容错重试**：
-   - 若请求在**还没向客户端发送任何 `delta` 文本前**遇到 `401` / `403` / `429` / `5xx`：
-     - 立即将该 Key 标记冷却（例如 `429` 冷却 60 秒，`401/403` 标记异常或长冷却），并异步回写数据库 `last_error` 与 `cooldown_until`。
-     - 将该 Key 加入 `excludeIDs`，自动换同 Provider 下一个可用 Key 重试（最多 3 次）。
-   - 若流**已经推了一半**才断开，不再静默重试（避免文本重复拼接），而是向客户端下发 `event: error` 并记录日志。
+3. **冷却**
 
-### 3.5 三家适配器必须兜住的协议差异
+| 错误 | 处理 |
+| :--- | :--- |
+| `429` | 按 `Retry-After`，否则 `KEY_COOLDOWN_SECONDS` |
+| `401` / `403`、Gemini 的 `API_KEY_INVALID` | 冷却 1 小时 |
+| 余额耗尽 | 标记 `exhausted`，需管理员恢复 |
+| `5xx`、网络错误 | 冷却 10 秒 |
+| 其他 `4xx` | 请求本身有误：不冷却、不换 Key |
+
+4. **重试**：在下发任何 `delta` **或 `tool_call`** 之前失败，自动换 Key 重试，最多 3 次；之后失败则下发 `error` 并保存已生成内容。
+5. **RPM**：`rpm_limit` 在内存中按滑动窗口执行，Key 池状态只在单实例内有效。
+
+### 3.5 生成的生命周期
+
+1. **开始（一个事务）**：锁定成员 → 检查额度 → 锁定会话 → 写入用户消息 → 预占额度。同一会话同时只能有一个生成。
+2. **生成**：与 HTTP 连接解耦。客户端断线后服务端继续生成并落库；主动停止需调用 cancel 接口。
+3. **结束（一个事务）**：写入回复、流水、累加额度、释放预占。厂商未返回最终用量时按已知值与估算值入账，并标记 `is_estimated`。
+4. **无输出即失败**：撤回本次输入（`rolled_back: true`），客户端把内容放回输入框。
+
+**历史裁剪**：取最近 `MAX_HISTORY_MESSAGES` 条，至少包含当前这一轮，且从 user 消息开始；超出模型上下文时按整轮丢弃最早的内容。
+
+### 3.6 三家适配器必须兜住的协议差异
 
 | 差异项 | 后端 Adapter 统一处理方式 |
 | :--- | :--- |
 | **流式事件格式** | Anthropic（`message_start` / `content_block_delta` / `message_delta`）、OpenAI、Gemini 各自解析，统一输出 `StreamEvent{Type: EventTextDelta / EventToolCall / EventUsage}`。 |
-| **参数与能力过滤** | 若模型在 `model_pricing` 中 `supports_pdf = false` 或 `supports_tools = false`，Adapter 自动过滤不兼容参数或提前返回 `400` 明确提示。 |
-| **跨模型切换历史** | 数据库 `messages` 始终存统一内部结构；会话中从 Claude 切到 GPT 再切到 Gemini 时，由当前目标 Adapter 重新渲染为目标厂商格式。 |
-| **Token 计费对齐** | 统一提取 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`，按 `model_pricing` 计算 `cost_micro_usd` 落库 `usage_logs`。 |
+| **参数与能力过滤** | 新附件不受支持时返回 `400`；历史中不受支持的附件降级为文字说明；模型不支持工具时忽略工具声明。 |
+| **跨模型切换历史** | 数据库 `messages` 始终存统一内部结构；会话中从 Claude 切到 GPT 再切到 Gemini 时，由当前目标 Adapter 重新渲染为目标厂商格式。工具调用 ID 由网关统一生成；Gemini 的 `thoughtSignature` 存于 `tool_calls[].provider_meta`，只回传给 Google。 |
+| **Token 计费对齐** | OpenAI / Gemini 的输入数包含缓存命中，需先扣除；Gemini 的思考 Token 计入输出。统一提取 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`，按 `model_pricing` 计算 `cost_micro_usd` 落库 `usage_logs`。 |
 
 ---
 
-### 3.6 对外接口契约（供 Flutter 调用）
+### 3.7 对外接口契约（供 Flutter 调用）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 无 | 健康检查 |
 | `GET` | `/v1/models` | Bearer JWT | 获取当前启用的模型列表、能力标签与倍率 |
 | `POST` | `/v1/chat/stream` | Bearer JWT | 发送消息（可指定 `model`、附件、`tool_results`）并接收统一 SSE 流 |
+| `POST` | `/v1/chat/requests/:id/cancel` | Bearer JWT | 停止生成，已生成部分会保存并计费 |
 | `GET` | `/v1/me/usage` | Bearer JWT | 获取本人当月总消耗及按模型分布 |
 | `GET` | `/v1/admin/usage?month=YYYY-MM` | Bearer JWT (`admin`) | 按成员、模型、Provider 汇总全队用量与成本 |
 | `POST` | `/v1/admin/keys` | Bearer JWT (`admin`) | 新增/加密写入某厂商 API Key 并刷新内存 Key 池 |
-| `PATCH` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 启用/禁用 Key、调整权重或代理地址 |
+| `GET` | `/v1/admin/keys` | Bearer JWT (`admin`) | Key 列表与冷却状态，不含密钥 |
+| `PATCH` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 启用/禁用 Key、调整权重或代理地址；设为 `active` 会清除冷却 |
+| `DELETE` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 删除 Key，历史账目保留 |
+| `POST` | `/v1/admin/keys/refresh` | Bearer JWT (`admin`) | 立即从数据库刷新 Key 池 |
+| `GET` / `PATCH` | `/v1/admin/users`、`/v1/admin/users/:id` | Bearer JWT (`admin`) | 成员列表；开通、额度、角色 |
+| `GET` / `PUT` | `/v1/admin/models`、`/v1/admin/models/:model` | Bearer JWT (`admin`) | 模型与定价管理 |
 
 #### `POST /v1/chat/stream` 统一请求体示例
 
@@ -420,13 +255,31 @@ type LLMProvider interface {
       "name": "error.png",
       "kind": "image"
     }
-  ]
+  ],
+  "request_id": "可选 UUID，用于幂等与停止",
+  "tools": ["list_local_dir", "read_local_file", "write_local_file"]
 }
 ```
+
+**工具回合**：收到 `done` 且 `stop_reason = "tool_use"` 后，执行全部 `tool_call`，再用同一会话提交结果（不带 `text`）：
+
+```json
+{
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "model": "claude-sonnet-4-5",
+  "tools": ["read_local_file"],
+  "tool_results": [{ "tool_call_id": "call_abc123", "content": "文件内容", "is_error": false }]
+}
+```
+
+结果必须与上一条回复中的调用一一对应。每条用户消息最多 25 个工具回合。用户不执行工具而直接继续提问时，服务端自动补上“已取消”。
 
 #### 统一 SSE 响应事件格式（无论后端是 Claude / GPT / Gemini）
 
 ```text
+event: start
+data: {"request_id":"uuid","message_id":"uuid"}
+
 event: delta
 data: {"text":"从截图"}
 
@@ -434,8 +287,15 @@ event: tool_call
 data: {"id":"call_abc123","name":"read_local_file","arguments":{"path":"config.yaml"}}
 
 event: done
-data: {"message_id":"uuid","model":"claude-sonnet-4-5","input_tokens":1240,"output_tokens":380,"cost_micro_usd":9420}
+data: {"message_id":"uuid","model":"claude-sonnet-4-5","stop_reason":"end_turn","input_tokens":1240,"output_tokens":380,"charged_tokens":1620,"cost_micro_usd":9420,"is_estimated":false,"rolled_back":false}
+
+event: error
+data: {"code":"upstream_error","message":"模型服务异常，请稍后重试","retryable":true,"rolled_back":false}
 ```
+
+- `stop_reason`：`end_turn` / `tool_use` / `max_tokens` / `content_filter` / `cancelled`。
+- 每 15 秒发送一次 `: ping` 注释行保持连接。
+- 流开始前的错误（鉴权、额度、参数）以普通 HTTP 状态码加 `{"code","message"}` 返回。
 
 ---
 
@@ -451,10 +311,12 @@ lib/
 │   ├── ai_model.dart             # 对应 GET /v1/models (能力标签、倍率)
 │   ├── conversation.dart         # 会话 (含当前选中的 model)
 │   ├── chat_message.dart         # 统一消息模型
-│   └── usage_summary.dart        # 个人/全队用量统计
+│   ├── usage_summary.dart        # 个人/全队用量统计
+│   └── admin.dart                # 成员与 Key 池
 ├── services/
 │   ├── supabase_service.dart     # 登录、会话 CRUD、Storage 上传
-│   ├── gateway_service.dart      # 拉取模型列表、SSE 流解析、用量查询
+│   ├── gateway_service.dart      # 网关接口
+│   ├── sse.dart                  # 统一 SSE 解析
 │   └── local_tool_executor.dart  # (可选) 白名单目录内的本地文件读写执行器
 ├── providers/
 │   ├── auth_provider.dart
@@ -464,6 +326,7 @@ lib/
     ├── login_screen.dart
     ├── chat_screen.dart          # 顶部统一模型选择器 + 侧边栏会话 + 消息流
     ├── usage_screen.dart         # 个人 Token 分布 & 管理员看板
+    ├── members_screen.dart       # (仅 admin 可见) 开通成员、调整额度与角色
     └── admin_keys_screen.dart    # (仅 admin 可见) 管理多家 Key 池与冷却状态
 ```
 
@@ -475,35 +338,15 @@ lib/
 
 ### 4.3 Flutter 统一 SSE 流解析（含 `tool_call`）
 
-```dart
-String currentEvent = '';
-await for (final line in response.data!.stream.transform(utf8.decoder).transform(const LineSplitter())) {
-  if (line.startsWith('event:')) {
-    currentEvent = line.substring(6).trim();
-  } else if (line.startsWith('data:')) {
-    final jsonStr = line.substring(5).trim();
-    if (jsonStr.isEmpty) continue;
-    final data = jsonDecode(jsonStr) as Map<String, dynamic>;
-    switch (currentEvent) {
-      case 'delta':
-        onDelta(data['text'] as String);
-        break;
-      case 'tool_call':
-        onToolCall(data); // 交由 local_tool_executor 校验白名单后执行并回传
-        break;
-      case 'done':
-        onDone(data);
-        break;
-      case 'error':
-        onError(data['message'] as String? ?? 'unknown error');
-        break;
-    }
-  }
-}
-```
+实现见 [`sse.dart`](client/lib/services/sse.dart)。使用 `package:http`：它在 Web 端基于 fetch，能够流式读取响应。
+
+流在 `done` / `error` 之前断开时，客户端轮询 `chat_requests`，等服务端生成结束后重新加载消息，不会重发请求。
 
 ### 4.4 本地文件操作安全边界（桌面端推荐）
-* **工作区白名单**：用户必须先通过系统目录选择器授权一个文件夹，执行任何读写前先做路径规范化（`p.normalize`）并校验前缀在白名单内，防止 `../` 路径穿越。
+* **工作区白名单**：用户必须先通过系统目录选择器授权一个文件夹，读写前先解析符号链接得到真实路径，再用 `p.isWithin` 按路径段判断。只比较字符串前缀不够：`/work-evil` 会匹配 `/work`，符号链接也能逃逸。
+* **写入需确认**：每次写文件都弹窗展示路径与完整内容，用户同意后才执行。
+* **内容会外发**：读取的文件会发送给模型厂商，界面需要明确告知。
+* **不加载远程图片**：模型输出中的图片链接只显示文字，防止提示词注入借图片 URL 外泄文件内容。
 * **平台差异**：macOS / Windows / Linux 桌面端最适合；iOS / Android 受沙箱限制仅适合操作应用目录或用户显式选中的文件；Web 端不支持直接读写本地目录。
 
 ---
@@ -512,32 +355,19 @@ await for (final line in response.data!.stream.transform(utf8.decoder).transform
 
 ### 5.1 Nginx 反向代理（关键：关闭缓冲）
 
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name ai-gateway.your-team.com;
+配置文件：[`deploy/nginx.conf`](deploy/nginx.conf)（替换其中的域名与证书路径）。关键是 `proxy_buffering off`，否则 SSE 会被攒成一整块才下发。
 
-    ssl_certificate     /etc/letsencrypt/live/ai-gateway.your-team.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/ai-gateway.your-team.com/privkey.pem;
+网关用 Docker Compose 启动，只监听本机 8080 端口：
 
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Connection "";
-
-        proxy_buffering off;
-        proxy_cache off;
-        proxy_read_timeout 300s;
-    }
-}
+```bash
+cp ai-gateway/.env.example ai-gateway/.env   # 填写后再启动，PORT 保持 8080
+docker compose -f deploy/docker-compose.yml up -d --build
+curl http://127.0.0.1:8080/health
 ```
 
 ### 5.2 验收检查清单
 
-- [ ] **Supabase**：6 张表（含 `model_pricing` 和 `provider_keys`）建好、RLS 已开启、普通用户无法直接查询 `provider_keys`。
+- [ ] **Supabase**：7 张表（含 `model_pricing` 和 `provider_keys`）建好、RLS 已开启、普通用户无法直接查询 `provider_keys`。
 - [ ] **多 Key 加密与轮询**：为至少一家 Provider 录入 2 个 Key，模拟其中一个返回 `429`，确认首包前能自动冷却并切到备用 Key。
 - [ ] **跨模型切换**：同一会话先用 Claude 提问，再切换到 GPT / Gemini 继续追问，上下文连贯且前端无任何异常。
 - [ ] **多模态与能力拦截**：上传图片/PDF 测试各模型表现；不支持的附件类型能给出清晰提示。
