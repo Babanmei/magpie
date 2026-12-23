@@ -60,6 +60,6 @@ class AssistantText extends StatelessWidget {
         data: text,
         selectable: true,
         // 不加载模型输出里的远程图片：被注入的提示词可借图片 URL 外泄本地文件内容
-        sizedImageBuilder: (config) => Text('[图片 ${config.alt ?? config.uri}]'),
+        imageBuilder: (uri, title, alt) => Text('[图片 ${alt ?? uri}]'),
       );
 }
