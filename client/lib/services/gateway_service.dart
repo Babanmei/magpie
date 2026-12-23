@@ -1,0 +1,89 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/admin.dart';
+import '../models/ai_model.dart';
+import '../models/usage_summary.dart';
+import 'sse.dart';
+
+class GatewayException implements Exception {
+  const GatewayException(this.code, this.message);
+  final String code;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class GatewayService {
+  GatewayService({required this.baseUrl, required this.token, http.Client? client})
+      : _client = client ?? http.Client();
+
+  final String baseUrl;
+
+  /// 每次请求时取最新 token，避免长时间停留后使用过期凭证。
+  final Future<String> Function() token;
+  final http.Client _client;
+
+  void close() => _client.close();
+
+  Future<http.StreamedResponse> _send(String method, String path, [Object? body]) async {
+    final req = http.Request(method, Uri.parse('$baseUrl$path'));
+    req.headers['Authorization'] = 'Bearer ${await token()}';
+    if (body != null) {
+      req.headers['Content-Type'] = 'application/json';
+      req.body = jsonEncode(body);
+    }
+    final res = await _client.send(req);
+    if (res.statusCode ~/ 100 == 2) return res;
+    final text = await res.stream.bytesToString();
+    var error = GatewayException('http_${res.statusCode}', '网关返回错误 ${res.statusCode}');
+    try {
+      final j = jsonDecode(text) as Map<String, dynamic>;
+      error = GatewayException(j['code'] as String, j['message'] as String);
+    } catch (_) {
+      // 反向代理返回的非 JSON 错误页，保留默认说明
+    }
+    throw error;
+  }
+
+  Future<Map<String, dynamic>> _json(String method, String path, [Object? body]) async {
+    final text = await (await _send(method, path, body)).stream.bytesToString();
+    return text.isEmpty ? {} : jsonDecode(text) as Map<String, dynamic>;
+  }
+
+  Stream<SseEvent> chat(Map<String, dynamic> body) async* {
+    final res = await _send('POST', '/v1/chat/stream', body);
+    yield* parseSse(res.stream);
+  }
+
+  Future<void> cancel(String requestId) => _json('POST', '/v1/chat/requests/$requestId/cancel');
+
+  Future<List<AiModel>> models() async => [
+        for (final m in (await _json('GET', '/v1/models'))['models'] as List)
+          AiModel.fromJson(m as Map<String, dynamic>),
+      ];
+
+  Future<MyUsage> myUsage() async => MyUsage.fromJson(await _json('GET', '/v1/me/usage'));
+
+  // ---- 管理员 ----
+
+  Future<TeamUsage> teamUsage(String month) async =>
+      TeamUsage.fromJson(await _json('GET', '/v1/admin/usage?month=$month'));
+
+  Future<List<ProviderKeyInfo>> keys() async => [
+        for (final k in (await _json('GET', '/v1/admin/keys'))['keys'] as List)
+          ProviderKeyInfo.fromJson(k as Map<String, dynamic>),
+      ];
+
+  Future<void> createKey(Map<String, dynamic> body) => _json('POST', '/v1/admin/keys', body);
+  Future<void> patchKey(String id, Map<String, dynamic> body) => _json('PATCH', '/v1/admin/keys/$id', body);
+  Future<void> deleteKey(String id) => _json('DELETE', '/v1/admin/keys/$id');
+
+  Future<List<Profile>> users() async => [
+        for (final u in (await _json('GET', '/v1/admin/users'))['users'] as List)
+          Profile.fromJson(u as Map<String, dynamic>),
+      ];
+  Future<void> patchUser(String id, Map<String, dynamic> body) => _json('PATCH', '/v1/admin/users/$id', body);
+}
