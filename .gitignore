@@ -1,0 +1,4 @@
+.env
+*.log
+ai-gateway/bin/
+.DS_Store
