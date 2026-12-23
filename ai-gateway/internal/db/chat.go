@@ -85,7 +85,7 @@ func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, 
 			p.RequestID, p.ConversationID).Scan(&dup, &busy); err != nil {
 			return err
 		}
-		available := limit - used
+		available := limit - used - reserved
 		switch {
 		case dup:
 			return ErrDuplicateRequest
