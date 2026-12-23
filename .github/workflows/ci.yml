@@ -1,0 +1,63 @@
+name: CI
+on: [push]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: ai-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ai-gateway/go.mod
+          cache-dependency-path: ai-gateway/go.sum
+      - run: test -z "$(gofmt -l .)" && go vet ./...
+      - run: go test -race ./...
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      - run: docker build -t ai-gateway .
+
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      # 失败时把日志写成注解，在提交页面即可看到原因
+      - name: Analyze, test and build
+        run: |
+          run() {
+            if ! "$@" > /tmp/log 2>&1; then
+              cat /tmp/log
+              msg=$(grep -vE '^\s*(info|Downloading|Resolving)' /tmp/log | tail -c 3500 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+              echo "::error title=$1 $2::$msg"
+              return 1
+            fi
+            cat /tmp/log
+          }
+          failed=0
+          run flutter pub get || exit 1
+          run flutter analyze --no-fatal-infos || failed=1
+          run flutter test || failed=1
+          run flutter build web --release || failed=1
+          exit $failed
