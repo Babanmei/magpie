@@ -13,7 +13,8 @@ func (OpenAI) Name() string { return "openai" }
 const openAIBase = "https://api.openai.com/v1"
 
 func (OpenAI) StreamChat(ctx context.Context, key ProviderKey, req ChatRequest, on func(StreamEvent)) error {
-	if key.OpenAIAPI == "chat_completions" {
+	// Responses API 没有这几个参数，用到时改走 Chat Completions
+	if key.OpenAIAPI == "chat_completions" || len(req.Stop) > 0 || req.Seed != nil || req.FrequencyPenalty != nil || req.PresencePenalty != nil {
 		return openAIChat(ctx, key, req, on)
 	}
 	return openAIResponses(ctx, key, req, on)
@@ -67,9 +68,22 @@ func openAIResponses(ctx context.Context, key ProviderKey, req ChatRequest, on f
 	if len(req.Tools) > 0 {
 		tools := []obj{}
 		for _, t := range req.Tools {
-			tools = append(tools, obj{"type": "function", "name": t.Name, "description": t.Description, "parameters": t.Parameters, "strict": false})
+			tools = append(tools, obj{"type": "function", "name": t.Name, "description": t.Description, "parameters": t.Parameters, "strict": t.Strict})
 		}
 		body["tools"] = tools
+		openAIToolChoice(body, req, func(name string) obj { return obj{"type": "function", "name": name} })
+	}
+	openAISampling(body, req)
+	if req.ReasoningEffort != "" {
+		body["reasoning"] = obj{"effort": req.ReasoningEffort}
+	}
+	if f := req.Format; f != nil {
+		format := obj{"type": "json_object"}
+		if f.Schema != nil {
+			format = jsonSchemaFormat(f)
+			format["type"] = "json_schema"
+		}
+		body["text"] = obj{"format": format}
 	}
 
 	var tc toolCollector
@@ -118,6 +132,34 @@ func openAIResponses(ctx context.Context, key ProviderKey, req ChatRequest, on f
 		}
 		return false, nil
 	})
+}
+
+func openAISampling(body obj, req ChatRequest) {
+	if req.Temperature != nil {
+		body["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		body["top_p"] = *req.TopP
+	}
+}
+
+func openAIToolChoice(body obj, req ChatRequest, named func(string) obj) {
+	if req.ToolName != "" {
+		body["tool_choice"] = named(req.ToolName)
+	} else if req.ToolChoice != "" {
+		body["tool_choice"] = req.ToolChoice
+	}
+	if req.ParallelTools != nil {
+		body["parallel_tool_calls"] = *req.ParallelTools
+	}
+}
+
+func jsonSchemaFormat(f *ResponseFormat) obj {
+	o := obj{"name": f.Name, "schema": f.Schema}
+	if f.Strict != nil {
+		o["strict"] = *f.Strict
+	}
+	return o
 }
 
 func toolOutput(r ToolResult) string {
@@ -179,9 +221,36 @@ func openAIChat(ctx context.Context, key ProviderKey, req ChatRequest, on func(S
 	if len(req.Tools) > 0 {
 		tools := []obj{}
 		for _, t := range req.Tools {
-			tools = append(tools, obj{"type": "function", "function": obj{"name": t.Name, "description": t.Description, "parameters": t.Parameters}})
+			fn := obj{"name": t.Name, "description": t.Description, "parameters": t.Parameters}
+			if t.Strict {
+				fn["strict"] = true
+			}
+			tools = append(tools, obj{"type": "function", "function": fn})
 		}
 		body["tools"] = tools
+		openAIToolChoice(body, req, func(name string) obj { return obj{"type": "function", "function": obj{"name": name}} })
+	}
+	openAISampling(body, req)
+	if len(req.Stop) > 0 {
+		body["stop"] = req.Stop
+	}
+	if req.Seed != nil {
+		body["seed"] = *req.Seed
+	}
+	if req.FrequencyPenalty != nil {
+		body["frequency_penalty"] = *req.FrequencyPenalty
+	}
+	if req.PresencePenalty != nil {
+		body["presence_penalty"] = *req.PresencePenalty
+	}
+	if req.ReasoningEffort != "" {
+		body["reasoning_effort"] = req.ReasoningEffort
+	}
+	if f := req.Format; f != nil {
+		body["response_format"] = obj{"type": "json_object"}
+		if f.Schema != nil {
+			body["response_format"] = obj{"type": "json_schema", "json_schema": jsonSchemaFormat(f)}
+		}
 	}
 
 	var tc toolCollector

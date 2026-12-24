@@ -226,12 +226,10 @@ func (s *Store) PatchKey(ctx context.Context, id string, p KeyPatch) (KeyInfo, e
 	return k, mapErr(err)
 }
 
-func (s *Store) DeleteKey(ctx context.Context, id string) error {
-	t, err := s.pool.Exec(ctx, `delete from public.provider_keys where id = $1`, id)
-	if err == nil && t.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+// DeleteKey 返回被删除 Key 的名称，供操作日志使用。
+func (s *Store) DeleteKey(ctx context.Context, id string) (name string, err error) {
+	err = s.pool.QueryRow(ctx, `delete from public.provider_keys where id = $1 returning provider || ' / ' || label`, id).Scan(&name)
+	return name, mapErr(err)
 }
 
 // ---- 用量 ----
@@ -250,6 +248,8 @@ type UsageRow struct {
 var usageDims = map[string]string{
 	"user": "user_email", "model": "model", "provider": "provider",
 	"key": "provider || ' / ' || provider_key_label", "total": "'total'",
+	"day":     "to_char(created_at at time zone 'UTC', 'YYYY-MM-DD')",
+	"api_key": "case when api_key_name = '' then '（客户端对话）' else user_email || ' / ' || api_key_name end",
 }
 
 // Usage 按维度汇总；userID 为空表示全队，month 为空表示当月。

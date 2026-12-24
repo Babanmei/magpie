@@ -14,16 +14,52 @@ func (Gemini) Name() string { return "google" }
 const skipSignature = "skip_thought_signature_validator"
 
 func (Gemini) StreamChat(ctx context.Context, key ProviderKey, req ChatRequest, on func(StreamEvent)) error {
-	body := obj{"contents": geminiContents(req.Messages), "generationConfig": obj{"maxOutputTokens": req.MaxTokens}}
+	gen := obj{"maxOutputTokens": req.MaxTokens}
+	if req.Temperature != nil {
+		gen["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		gen["topP"] = *req.TopP
+	}
+	if len(req.Stop) > 0 {
+		gen["stopSequences"] = req.Stop
+	}
+	if req.Seed != nil {
+		gen["seed"] = *req.Seed
+	}
+	// Gemini 不支持工具与 JSON 输出同时使用，此时以工具为准
+	if f := req.Format; f != nil && len(req.Tools) == 0 {
+		gen["responseMimeType"] = "application/json"
+		if f.Schema != nil {
+			gen["responseJsonSchema"] = f.Schema
+		}
+	}
+	body := obj{"contents": geminiContents(req.Messages), "generationConfig": gen}
 	if req.SystemPrompt != "" {
 		body["systemInstruction"] = obj{"parts": []obj{{"text": req.SystemPrompt}}}
 	}
 	if len(req.Tools) > 0 {
 		decls := []obj{}
 		for _, t := range req.Tools {
-			decls = append(decls, obj{"name": t.Name, "description": t.Description, "parameters": t.Parameters})
+			field := "parameters" // 只接受 OpenAPI 子集
+			if t.External {
+				field = "parametersJsonSchema"
+			}
+			decls = append(decls, obj{"name": t.Name, "description": t.Description, field: t.Parameters})
 		}
 		body["tools"] = []obj{{"functionDeclarations": decls}}
+		fc := obj{}
+		switch {
+		case req.ToolName != "":
+			fc = obj{"mode": "ANY", "allowedFunctionNames": []string{req.ToolName}}
+		case req.ToolChoice == "required":
+			fc["mode"] = "ANY"
+		case req.ToolChoice == "none":
+			fc["mode"] = "NONE"
+		}
+		if len(fc) > 0 {
+			body["toolConfig"] = obj{"functionCallingConfig": fc}
+		}
 	}
 
 	var tc toolCollector

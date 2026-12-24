@@ -86,7 +86,30 @@ type UnifiedMessage struct {
 type ToolDef struct {
 	Name        string
 	Description string
-	Parameters  map[string]any // JSON Schema 的通用子集
+	Parameters  map[string]any // JSON Schema
+	External    bool           // 由 API 调用方定义，schema 可能用到完整的 JSON Schema 语法
+	Strict      bool           // 仅 OpenAI
+}
+
+// Params 是 OpenAI 兼容接口可传入的可选参数，零值表示未指定。
+// 厂商没有对应能力的参数会被忽略，取值范围不同的会被收敛到目标厂商的范围。
+type Params struct {
+	Temperature, TopP                 *float64
+	FrequencyPenalty, PresencePenalty *float64
+	Seed                              *int64
+	Stop                              []string
+	ToolChoice                        string // "" | auto | none | required
+	ToolName                          string // 强制调用的工具，优先于 ToolChoice
+	ParallelTools                     *bool
+	ReasoningEffort                   string // 仅 OpenAI
+	Format                            *ResponseFormat
+}
+
+// ResponseFormat 要求输出 JSON；Schema 为空表示任意 JSON 对象。
+type ResponseFormat struct {
+	Name   string
+	Schema map[string]any
+	Strict *bool
 }
 
 type ChatRequest struct {
@@ -95,6 +118,7 @@ type ChatRequest struct {
 	MaxTokens    int
 	Messages     []UnifiedMessage
 	Tools        []ToolDef
+	Params
 }
 
 type ProviderKey struct {

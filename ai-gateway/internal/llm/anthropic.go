@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"strings"
 )
 
 type Anthropic struct{}
@@ -13,8 +14,28 @@ type obj = map[string]any
 
 func (Anthropic) StreamChat(ctx context.Context, key ProviderKey, req ChatRequest, on func(StreamEvent)) error {
 	body := obj{"model": req.Model, "max_tokens": req.MaxTokens, "stream": true, "messages": anthropicMessages(req.Messages)}
-	if req.SystemPrompt != "" {
-		body["system"] = req.SystemPrompt
+	system := req.SystemPrompt
+	if f := req.Format; f != nil {
+		// 不是所有 Claude 模型都支持原生结构化输出，统一用指令约束
+		system = strings.TrimSpace(system + "\n\n" + jsonInstruction(f))
+	}
+	if system != "" {
+		body["system"] = system
+	}
+	// 新模型不允许同时指定两者；取值上限为 1，OpenAI 为 2
+	if req.Temperature != nil {
+		body["temperature"] = min(*req.Temperature, 1)
+	} else if req.TopP != nil {
+		body["top_p"] = *req.TopP
+	}
+	var stops []string
+	for _, s := range req.Stop {
+		if strings.TrimSpace(s) != "" { // 纯空白的停止符会被拒绝
+			stops = append(stops, s)
+		}
+	}
+	if len(stops) > 0 {
+		body["stop_sequences"] = stops
 	}
 	if len(req.Tools) > 0 {
 		tools := []obj{}
@@ -22,6 +43,19 @@ func (Anthropic) StreamChat(ctx context.Context, key ProviderKey, req ChatReques
 			tools = append(tools, obj{"name": t.Name, "description": t.Description, "input_schema": t.Parameters})
 		}
 		body["tools"] = tools
+		choice := obj{"type": "auto"}
+		switch {
+		case req.ToolName != "":
+			choice = obj{"type": "tool", "name": req.ToolName}
+		case req.ToolChoice == "required":
+			choice["type"] = "any"
+		case req.ToolChoice == "none":
+			choice["type"] = "none"
+		}
+		if req.ParallelTools != nil && choice["type"] != "none" {
+			choice["disable_parallel_tool_use"] = !*req.ParallelTools
+		}
+		body["tool_choice"] = choice
 	}
 
 	var usage Usage
@@ -155,6 +189,15 @@ func anthropicMessages(msgs []UnifiedMessage) []obj {
 		c[len(c)-1]["cache_control"] = obj{"type": "ephemeral"}
 	}
 	return out
+}
+
+func jsonInstruction(f *ResponseFormat) string {
+	s := "Respond with a single valid JSON object only. Do not add explanations or Markdown code fences."
+	if f.Schema != nil {
+		b, _ := json.Marshal(f.Schema)
+		s += " It must conform to this JSON Schema:\n" + string(b)
+	}
+	return s
 }
 
 func nonEmpty(s string) string {

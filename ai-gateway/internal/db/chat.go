@@ -21,6 +21,7 @@ var (
 	ErrDuplicateRequest  = errors.New("重复的 request_id")
 	ErrToolMismatch      = errors.New("tool_results 与待处理的工具调用不一致")
 	ErrTooManyToolRounds = errors.New("连续工具调用轮数过多")
+	ErrKeyQuotaExceeded  = errors.New("该 API Key 的本月额度已用完")
 )
 
 const maxToolRounds = 25
@@ -45,26 +46,8 @@ type BeginResult struct {
 // BeginChat 在一个事务内完成：配额检查与预占、归属校验、会话加锁、写入消息、读取历史。
 func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// 锁住 profile 行，使同一用户的并发请求串行通过配额检查
-		var active bool
-		var limit, used int64
-		err := tx.QueryRow(ctx, `select is_active, monthly_token_limit,
-			case when billing_month = public.current_billing_month() then tokens_used_month else 0 end
-			from public.profiles where id = $1 for update`, p.UserID).Scan(&active, &limit, &used)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
-			return ErrInactive
-		}
+		available, running, err := admit(ctx, tx, p.UserID, false)
 		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `update public.chat_requests set status = 'interrupted', finished_at = now()
-			where user_id = $1 and status = 'running' and expires_at < now()`, p.UserID); err != nil {
-			return err
-		}
-		var running int
-		var reserved int64
-		if err := tx.QueryRow(ctx, `select count(*), coalesce(sum(reserved_tokens),0)::bigint from public.chat_requests
-			where user_id = $1 and status = 'running'`, p.UserID).Scan(&running, &reserved); err != nil {
 			return err
 		}
 
@@ -85,7 +68,6 @@ func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, 
 			p.RequestID, p.ConversationID).Scan(&dup, &busy); err != nil {
 			return err
 		}
-		available := limit - used - reserved
 		switch {
 		case dup:
 			return ErrDuplicateRequest
@@ -132,6 +114,71 @@ func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, 
 		return err
 	})
 	return res, err
+}
+
+// admit 锁住 profile 行，使同一用户的并发请求串行通过配额检查。
+// 返回剩余额度，以及同类（对话 / API）正在运行的请求数；两类分开计数，脚本不会占满对话的并发。
+func admit(ctx context.Context, tx pgx.Tx, userID string, api bool) (available int64, running int, err error) {
+	var active bool
+	err = tx.QueryRow(ctx, `select is_active, monthly_token_limit -
+		case when billing_month = public.current_billing_month() then tokens_used_month else 0 end
+		from public.profiles where id = $1 for update`, userID).Scan(&active, &available)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
+		return 0, 0, ErrInactive
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if _, err = tx.Exec(ctx, `update public.chat_requests set status = 'interrupted', finished_at = now()
+		where user_id = $1 and status = 'running' and expires_at < now()`, userID); err != nil {
+		return 0, 0, err
+	}
+	var reserved int64
+	err = tx.QueryRow(ctx, `select count(*) filter (where (conversation_id is null) = $2), coalesce(sum(reserved_tokens),0)::bigint
+		from public.chat_requests where user_id = $1 and status = 'running'`, userID, api).Scan(&running, &reserved)
+	return available - reserved, running, err
+}
+
+type BeginAPIParams struct {
+	RequestID, UserID string
+	Key               APIKey
+	Model             Model
+	EstimatedInput    int
+	MaxTokens         int
+	MaxConcurrent     int
+	TTL               time.Duration
+}
+
+// BeginAPI 为 OpenAI 兼容接口预占额度。对话内容不落库，只登记请求本身。
+func (s *Store) BeginAPI(ctx context.Context, p BeginAPIParams) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		available, running, err := admit(ctx, tx, p.UserID, true)
+		if err != nil {
+			return err
+		}
+		if running >= p.MaxConcurrent {
+			return ErrTooManyRequests
+		}
+		if available <= 0 {
+			return ErrQuotaExceeded
+		}
+		if p.Key.MonthlyLimit != nil {
+			var used int64
+			if err := tx.QueryRow(ctx, `select (select coalesce(sum(charged_tokens),0) from public.usage_logs
+				where api_key_id = $1 and billing_month = public.current_billing_month())::bigint
+				+ (select coalesce(sum(reserved_tokens),0) from public.chat_requests where api_key_id = $1 and status = 'running')::bigint`,
+				p.Key.ID).Scan(&used); err != nil {
+				return err
+			}
+			if available = min(available, *p.Key.MonthlyLimit-used); available <= 0 {
+				return ErrKeyQuotaExceeded
+			}
+		}
+		reserve := min(available, max(1, p.Model.Charge(int64(p.EstimatedInput+p.MaxTokens))))
+		_, err = tx.Exec(ctx, `insert into public.chat_requests (id, user_id, api_key_id, model, reserved_tokens, expires_at)
+			values ($1,$2,$3,$4,$5, now() + $6)`, p.RequestID, p.UserID, p.Key.ID, p.Model.Model, reserve, p.TTL)
+		return err
+	})
 }
 
 // checkToolResults 要求结果与最后一条 assistant 消息里的调用一一对应，防止伪造工具历史。
@@ -267,7 +314,8 @@ func (m Model) Cost(u llm.Usage) int64 {
 }
 
 type FinishParams struct {
-	RequestID, UserID, ConversationID string
+	RequestID, UserID, ConversationID string // ConversationID 为空表示 API 调用
+	APIKeyID, APIKeyName              string
 	UserMessageID                     string
 	Model                             Model
 	Key                               llm.ProviderKey
@@ -306,7 +354,7 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 		}
 		// 生成期间会话可能已被用户删除：消息不再保存，但账必须记
 		var conv *string
-		err = tx.QueryRow(ctx, `select id::text from public.conversations where id = $1 for update`, p.ConversationID).Scan(&conv)
+		err = tx.QueryRow(ctx, `select id::text from public.conversations where id = nullif($1,'')::uuid for update`, p.ConversationID).Scan(&conv)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -341,10 +389,12 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 				uid = &p.UserID
 			}
 			tag, err := tx.Exec(ctx, `insert into public.usage_logs (request_id, user_id, user_email, conversation_id, message_id, provider, model,
-				provider_key_id, provider_key_label, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, charged_tokens, cost_micro_usd, is_estimated)
-				values ($1,$2,$3,$4,$5,$6,$7,(select id from public.provider_keys where id = $8),$9,$10,$11,$12,$13,$14,$15,$16) on conflict (request_id) do nothing`,
+				provider_key_id, provider_key_label, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, charged_tokens, cost_micro_usd, is_estimated,
+				api_key_id, api_key_name)
+				values ($1,$2,$3,$4,$5,$6,$7,(select id from public.provider_keys where id = $8),$9,$10,$11,$12,$13,$14,$15,$16,
+				(select id from public.api_keys where id = nullif($17,'')::uuid),$18) on conflict (request_id) do nothing`,
 				p.RequestID, uid, email, conv, msgID, p.Model.Provider, p.Model.Model, p.Key.ID, p.Key.Label,
-				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens, res.Charged, res.Cost, p.Estimated)
+				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens, res.Charged, res.Cost, p.Estimated, p.APIKeyID, p.APIKeyName)
 			if err != nil {
 				return err
 			}

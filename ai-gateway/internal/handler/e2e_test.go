@@ -85,7 +85,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	cfg := config.Config{MasterKey: bytes.Repeat([]byte{9}, 32), SupabaseURL: e.upstream.URL, ServiceRoleKey: "svc", JWTSecret: "s",
-		MaxHistoryMessages: 20, KeyCooldown: time.Minute, GenerationTimeout: 20 * time.Second, MaxConcurrentPerUser: 3, AllowInsecureURLs: true}
+		MaxHistoryMessages: 20, KeyCooldown: time.Minute, GenerationTimeout: 20 * time.Second, MaxConcurrentPerUser: 3, MaxAPIConcurrentPerUser: 3, AllowInsecureURLs: true}
 	pool := keypool.New(store, cfg.MasterKey, cfg.KeyCooldown)
 	e.srv = New(cfg, store, pool)
 	e.api = httptest.NewServer(e.srv.Router())
@@ -98,6 +98,7 @@ func setup(t *testing.T) *env {
 		root.Exec(ctx, "drop database "+name+" with (force)")
 		root.Close(ctx)
 	})
+	e.exec(`update app_settings set public_signup = true`)
 	e.admin, e.user = e.newUser("admin@x.com"), e.newUser("user@x.com")
 	e.exec(`update profiles set is_active = true, role = 'admin' where id = $1`, e.admin)
 	e.exec(`update profiles set is_active = true where id = $1`, e.user)
@@ -144,6 +145,10 @@ func (e *env) serveUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := io.ReadAll(r.Body)
+	if p, ok := strings.CutPrefix(r.URL.Path, "/auth/v1"); ok {
+		e.serveAuth(w, r.Method, p, string(b))
+		return
+	}
 	key := r.Header.Get("x-api-key") + r.Header.Get("x-goog-api-key") + strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	e.mu.Lock()
 	e.bodies = append(e.bodies, string(b))
