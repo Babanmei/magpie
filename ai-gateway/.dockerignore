@@ -3,3 +3,6 @@
 !.env.example
 bin
 .git
+**/node_modules
+web/static/*
+!web/static/.gitkeep

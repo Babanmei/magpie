@@ -155,7 +155,8 @@ func CORS(origins []string) gin.HandlerFunc {
 				c.Header("Access-Control-Max-Age", "600")
 			}
 		}
-		if c.Request.Method == http.MethodOptions {
+		// 有专门 OPTIONS 路由的路径（OpenAI 兼容接口）自行处理预检
+		if c.Request.Method == http.MethodOptions && c.FullPath() == "" {
 			c.AbortWithStatus(http.StatusNoContent)
 		}
 	}

@@ -25,6 +25,17 @@ jobs:
         with:
           go-version-file: ai-gateway/go.mod
           cache-dependency-path: ai-gateway/go.sum
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            ai-gateway/web/package-lock.json
+            ai-gateway/internal/handler/testdata/sdk/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: ai-gateway/web
+      - run: npm ci
+        working-directory: ai-gateway/internal/handler/testdata/sdk
       - run: test -z "$(gofmt -l .)" && go vet ./...
       - run: go test -race ./...
         env:
@@ -48,6 +59,7 @@ jobs:
             exit 1
           fi
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/models)" = 401
+          curl -fsS http://127.0.0.1:8080/docs | grep -q '/assets/index-'
       - name: Check Nginx config
         working-directory: .
         run: |
@@ -59,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: client
+        working-directory: app
         shell: bash
     steps:
       - uses: actions/checkout@v5

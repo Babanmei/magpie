@@ -120,8 +120,13 @@ func (s *Server) chatStream(c *gin.Context) {
 		case <-gone:
 		}
 	}
-	g := &generation{s: s, req: r, uid: uid, model: model, tools: tools, begin: begin, send: send}
-	genCtx, done := s.runs.start(context.WithoutCancel(ctx), r.RequestID, uid, s.cfg.GenerationTimeout)
+	g := &generation{s: s, send: send, estimatedInput: begin.EstimatedInput,
+		p: db.FinishParams{RequestID: r.RequestID, UserID: uid, ConversationID: r.ConversationID, UserMessageID: begin.MessageID, Model: model},
+		build: func(ctx context.Context) llm.ChatRequest {
+			return llm.ChatRequest{SystemPrompt: begin.SystemPrompt, MaxTokens: model.MaxOutputTokens, Tools: tools,
+				Messages: s.render(ctx, begin.History, model, len(tools) > 0)}
+		}}
+	genCtx, _, done := s.runs.start(context.WithoutCancel(ctx), r.RequestID, uid, s.cfg.GenerationTimeout)
 	go func() {
 		defer close(events)
 		defer done()
@@ -230,13 +235,11 @@ func beginError(c *gin.Context, err error) {
 // ---- 生成 ----
 
 type generation struct {
-	s     *Server
-	req   chatReq
-	uid   string
-	model db.Model
-	tools []llm.ToolDef
-	begin db.BeginResult
-	send  func(string, any)
+	s              *Server
+	p              db.FinishParams // 请求身份字段由调用方填好，其余在结束时补全
+	estimatedInput int
+	build          func(context.Context) llm.ChatRequest
+	send           func(string, any)
 
 	key   llm.ProviderKey
 	text  strings.Builder
@@ -252,7 +255,7 @@ func (g *generation) run(ctx context.Context) {
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
-				slog.Error("生成过程 panic", "request_id", g.req.RequestID, "panic", p)
+				slog.Error("生成过程 panic", "request_id", g.p.RequestID, "panic", p)
 				err = errors.New("panic")
 			}
 		}()
@@ -262,17 +265,17 @@ func (g *generation) run(ctx context.Context) {
 }
 
 func (g *generation) stream(ctx context.Context) error {
-	upstream := g.model.Model
-	if g.model.UpstreamModel != nil {
-		upstream = *g.model.UpstreamModel
+	model := g.p.Model
+	req := g.build(ctx)
+	req.Model = model.Model
+	if model.UpstreamModel != nil {
+		req.Model = *model.UpstreamModel
 	}
-	req := llm.ChatRequest{Model: upstream, SystemPrompt: g.begin.SystemPrompt, MaxTokens: g.model.MaxOutputTokens, Tools: g.tools,
-		Messages: g.s.render(ctx, g.begin.History, g.model, len(g.tools) > 0)}
-	provider := g.s.providers[g.model.Provider]
+	provider := g.s.providers[model.Provider]
 	tried := map[string]bool{}
 	var last error
 	for range maxAttempts {
-		key, err := g.s.pool.Pick(g.model.Provider, tried)
+		key, err := g.s.pool.Pick(model.Provider, tried)
 		if err != nil {
 			if last != nil {
 				return last // 已试过的真实错误比"没有 Key"更有信息量
@@ -288,7 +291,7 @@ func (g *generation) stream(ctx context.Context) error {
 		if !errors.As(err, &ue) {
 			return err
 		}
-		slog.Warn("上游失败", "request_id", g.req.RequestID, "provider", key.Provider, "key", key.Label, "err", ue)
+		slog.Warn("上游失败", "request_id", g.p.RequestID, "provider", key.Provider, "key", key.Label, "err", ue)
 		g.s.pool.ReportFailure(key.ID, ue)
 		// 只要已经向客户端发过文本或工具调用，就不能重试，否则内容会重复
 		if g.hasOutput() || !ue.Retryable() {
@@ -307,6 +310,9 @@ func (g *generation) onEvent(e llm.StreamEvent) {
 			g.send("delta", gin.H{"text": e.Text})
 		}
 	case llm.EventToolCall:
+		if g.p.APIKeyID != "" {
+			g.s.sigs.put(e.ToolCall.ID, e.ToolCall.ProviderMeta)
+		}
 		g.calls = append(g.calls, *e.ToolCall)
 		g.send("tool_call", gin.H{"id": e.ToolCall.ID, "name": e.ToolCall.Name, "arguments": e.ToolCall.Arguments})
 	case llm.EventUsage:
@@ -335,7 +341,7 @@ func (g *generation) finish(ctx context.Context, err error) {
 		// 厂商没来得及返回最终 usage：以已知值与估算值中的较大者入账
 		estimated = true
 		if usage.InputTokens+usage.CacheReadTokens+usage.CacheCreationTokens == 0 {
-			usage.InputTokens = g.begin.EstimatedInput
+			usage.InputTokens = g.estimatedInput
 		}
 		out := db.EstimateTokens(g.text.String())
 		for _, c := range g.calls {
@@ -348,8 +354,8 @@ func (g *generation) finish(ctx context.Context, err error) {
 		calls = nil // 没有正常结束的回合不保存工具调用，避免历史里出现悬空调用
 	}
 
-	p := db.FinishParams{RequestID: g.req.RequestID, UserID: g.uid, ConversationID: g.req.ConversationID, UserMessageID: g.begin.MessageID,
-		Model: g.model, Key: g.key, Status: status, ErrorCode: code, Text: g.text.String(), ToolCalls: calls, Usage: usage, Estimated: estimated}
+	p := g.p
+	p.Key, p.Status, p.ErrorCode, p.Text, p.ToolCalls, p.Usage, p.Estimated = g.key, status, code, g.text.String(), calls, usage, estimated
 	res, ferr := g.persist(p)
 	if ferr != nil {
 		// 记录全部计费字段，便于人工补账
@@ -363,7 +369,7 @@ func (g *generation) finish(ctx context.Context, err error) {
 			"rolled_back": status == "failed"}) // rolled_back：输入已撤回，客户端应恢复到输入框
 		return
 	}
-	g.send("done", gin.H{"message_id": res.MessageID, "model": g.model.Model, "stop_reason": g.stop,
+	g.send("done", gin.H{"message_id": res.MessageID, "model": p.Model.Model, "stop_reason": g.stop,
 		"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens,
 		"cache_read_tokens": usage.CacheReadTokens, "cache_creation_tokens": usage.CacheCreationTokens,
 		"charged_tokens": res.Charged, "cost_micro_usd": res.Cost, "is_estimated": estimated,
@@ -444,22 +450,25 @@ func (s *Server) render(ctx context.Context, hist []llm.UnifiedMessage, m db.Mod
 		if len(notes) > 0 {
 			msg.Text = strings.TrimSpace(strings.Join(notes, "\n") + "\n" + msg.Text)
 		}
-		if toolsOn {
-			continue
-		}
-		// 厂商要求历史里有工具调用时必须同时声明工具；未启用工具时改写为普通文本
-		for _, call := range msg.ToolCalls {
-			msg.Text = strings.TrimSpace(fmt.Sprintf("%s\n[调用工具 %s %s]", msg.Text, call.Name, call.Arguments))
-		}
-		msg.ToolCalls = nil
-		if msg.Role == "tool" {
-			for _, r := range msg.ToolResults {
-				msg.Text += fmt.Sprintf("[工具 %s 的结果]\n%s\n", r.Name, r.Content)
-			}
-			msg.Role, msg.ToolResults = "user", nil
+		if !toolsOn {
+			flattenTools(msg)
 		}
 	}
 	return out
+}
+
+// flattenTools 把工具调用与结果改写为普通文本：厂商要求历史里有工具调用时必须同时声明工具。
+func flattenTools(msg *llm.UnifiedMessage) {
+	for _, call := range msg.ToolCalls {
+		msg.Text = strings.TrimSpace(fmt.Sprintf("%s\n[调用工具 %s %s]", msg.Text, call.Name, call.Arguments))
+	}
+	msg.ToolCalls = nil
+	if msg.Role == "tool" {
+		for _, r := range msg.ToolResults {
+			msg.Text += fmt.Sprintf("[工具 %s 的结果]\n%s\n", r.Name, r.Content)
+		}
+		msg.Role, msg.ToolResults = "user", nil
+	}
 }
 
 // ---- 运行中的生成 ----
@@ -483,14 +492,14 @@ type runs struct {
 
 func newRuns() *runs { return &runs{m: map[string]run{}} }
 
-func (r *runs) start(parent context.Context, id, uid string, timeout time.Duration) (context.Context, func()) {
+func (r *runs) start(parent context.Context, id, uid string, timeout time.Duration) (context.Context, context.CancelCauseFunc, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	ctx, stop := context.WithTimeout(ctx, timeout)
 	r.mu.Lock()
 	r.m[id] = run{uid, cancel}
 	r.wg.Add(1)
 	r.mu.Unlock()
-	return ctx, func() {
+	return ctx, cancel, func() {
 		stop()
 		cancel(nil)
 		r.mu.Lock()

@@ -10,35 +10,38 @@
 | 目录 | 内容 |
 | :--- | :--- |
 | `supabase/` | 数据库迁移、示例模型、测试桩 |
-| `ai-gateway/` | Go 网关 |
-| `client/` | Flutter 客户端 |
+| `ai-gateway/` | Go 网关，含 OpenAI 兼容接口；`web/` 是官网与管理后台，编译进同一个程序 |
+| `app/` | Flutter 客户端 |
 | `deploy/` | Docker Compose 与 Nginx 配置 |
 
 1. **数据库**：按 2.4 节执行迁移（`magpie` 项目已执行完毕）。
-2. **首个管理员**：在客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
+2. **首个管理员**：系统里还没有成员时允许注册。在官网或客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
    ```sql
    update public.profiles set is_active = true, role = 'admin' where email = '你的邮箱';
    ```
-   之后的成员由管理员在客户端“成员”页开通。
+   之后的成员由管理员在后台“成员与邀请”页邀请或开通。公开注册默认关闭，可在同一页打开。
 3. **网关**：
    ```bash
    cd ai-gateway
    cp .env.example .env            # 按注释填写
+   (cd web && npm ci && npm run build)   # 构建官网，需要 Node 22；跳过则只有接口可用
    set -a; . ./.env; set +a
    go run ./cmd/server
    ```
 4. **客户端**：
    ```bash
-   cd client
+   cd app
    flutter create . --platforms=macos,windows,linux,android,ios   # 首次：生成原生工程，不会覆盖已有代码
    cp env.example.json env.json                                   # 填写 publishable key 与网关地址
    flutter run --dart-define-from-file=env.json
    ```
    - macOS 需在两个 `*.entitlements` 中加入 `com.apple.security.network.client` 和 `com.apple.security.files.user-selected.read-write`。
    - Web 需把页面来源加入网关的 `ALLOWED_ORIGINS`，例如 `flutter run -d chrome --web-port 3000` 对应 `http://localhost:3000`。
-5. 管理员登录后，在“Key 池”页录入厂商 Key，即可开始对话。
+   打开 `http://localhost:8080` 即是官网。官网登录需要填写 `SUPABASE_PUBLISHABLE_KEY`。改前端时可另开终端运行 `cd web && npm run dev`，接口会转发到 8080 端口。
+5. 管理员登录后，在后台“厂商 Key”页录入 Key，即可开始对话。
+6. **接入其他软件**：在官网“我的 API Key”创建 Key，Base URL 填 `https://你的域名/v1`。各软件的填法见官网 `/docs`。
 
-**测试**：`cd ai-gateway && TEST_DATABASE_URL=postgres://... go test ./...`（需要可建库的 PostgreSQL 17，不设置则跳过端到端测试）；`cd client && flutter test`。
+**测试**：`cd ai-gateway && TEST_DATABASE_URL=postgres://... go test ./...`（需要可建库的 PostgreSQL 17，不设置则跳过端到端测试；OpenAI SDK 测试需先在 `internal/handler/testdata/sdk` 执行 `npm ci`）；`cd app && flutter test`。
 
 设计审核中发现的问题与修订见 [docs/design-review.md](docs/design-review.md)。
 
@@ -94,6 +97,10 @@
 | `conversations` | 会话 |
 | `messages` | 统一消息结构。按 `seq` 排序；`status` 区分完整 / 已停止 / 中断；`tool_results` 保存工具结果 |
 | `chat_requests` | 每次生成一行，同时充当幂等键、会话互斥锁和配额预占 |
+| `app_settings` | 全局设置，目前只有公开注册开关 |
+| `invitations` | 邀请记录：预设角色与额度，接受后自动开通 |
+| `api_keys` | 成员的 API Key，只存 SHA-256 与末 4 位；可限制模型、月 Token、每分钟请求数和有效期 |
+| `audit_logs` | 管理员操作日志，不含密钥 |
 | `usage_logs` | 计费流水。`request_id` 唯一，不会重复记账；成员、Key 或会话删除后账目仍保留 |
 
 **计费口径**
@@ -108,7 +115,7 @@
 | :--- | :--- |
 | `profiles` | 读自己（admin 读全部）；只能改自己的 `display_name` |
 | `model_pricing` | 已开通成员读启用的模型 |
-| `provider_keys` | 无 |
+| `provider_keys`、`app_settings`、`invitations`、`api_keys`、`audit_logs` | 无，只由网关访问 |
 | `conversations` | 本人增删改查；未开通者不能新建 |
 | `messages` / `chat_requests` | 本人只读 |
 | `usage_logs` | 本人只读（admin 读全部） |
@@ -125,7 +132,10 @@ supabase db push
 psql "$DATABASE_URL" -f supabase/seed.sql   # 示例模型，价格请自行核对
 ```
 
-也可以在 SQL Editor 中按文件名顺序依次执行。团队内部使用时，建议在 Authentication 设置中关闭公开注册，改用邀请。
+也可以在 SQL Editor 中按文件名顺序依次执行。
+**注册控制**由 `handle_new_user()` 触发器执行：开关关闭时，只有受邀邮箱能创建账号，直接调用 Supabase 注册接口也会被拒绝。因此 Supabase 自带的“Allow new users to sign up”需保持开启，否则后台的开关打开后也无法注册。
+
+**邮件**：把 Site URL 设为官网地址，并把 `https://你的域名/**` 加入 Redirect URLs。Supabase 自带的邮件服务限额很低，正式使用请配置自己的 SMTP。没有 SMTP 时，可以在后台生成邀请链接自行转发。
 
 ---
 
@@ -150,11 +160,17 @@ ai-gateway/
 │   │   ├── anthropic.go          # Claude Messages API 适配器
 │   │   ├── openai.go             # OpenAI API 适配器
 │   │   └── gemini.go             # Google Gemini API 适配器
+│   ├── gotrue/client.go         # Supabase Auth 管理接口：邀请成员
 │   ├── storage/supabase.go       # 拉取私有桶附件并转 Base64
 │   └── handler/
 │       ├── models.go             # GET /v1/models
 │       ├── chat.go               # POST /v1/chat/stream
-│       └── admin.go              # 用量、Key 池、成员、模型管理接口
+│       ├── admin.go              # 用量、Key 池、成员、模型管理接口
+│       ├── account.go            # 本人 API Key、注册开关、邀请、操作日志、CSV 导出
+│       ├── apiauth.go            # API Key 鉴权与每分钟限制
+│       ├── openai.go / openai_parse.go   # /v1/chat/completions 与 /v1/models
+│       └── responses.go          # /v1/responses
+├── web/                          # 官网与管理后台（React + Vite），构建到 web/static 后由 embed.go 内嵌
 ├── .env.example
 ├── go.mod
 └── Dockerfile
@@ -228,9 +244,12 @@ type LLMProvider interface {
 | 方法 | 路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 无 | 健康检查 |
-| `GET` | `/v1/models` | Bearer JWT | 获取当前启用的模型列表、能力标签与倍率 |
+| `GET` | `/v1/models` | Bearer JWT 或 API Key | JWT 返回能力标签与倍率；API Key 返回 OpenAI 格式 |
+| `POST` | `/v1/chat/completions`、`/v1/responses` | API Key | OpenAI 兼容接口，见 3.8 |
 | `POST` | `/v1/chat/stream` | Bearer JWT | 发送消息（可指定 `model`、附件、`tool_results`）并接收统一 SSE 流 |
 | `POST` | `/v1/chat/requests/:id/cancel` | Bearer JWT | 停止生成，已生成部分会保存并计费 |
+| `GET` | `/v1/me` | Bearer JWT | 本人档案 |
+| `GET` / `POST` / `PUT` / `DELETE` | `/v1/me/api-keys[/:id]` | Bearer JWT | 管理本人的 API Key，完整 Key 只在创建时返回一次 |
 | `GET` | `/v1/me/usage` | Bearer JWT | 获取本人当月总消耗及按模型分布 |
 | `GET` | `/v1/admin/usage?month=YYYY-MM` | Bearer JWT (`admin`) | 按成员、模型、Provider 汇总全队用量与成本 |
 | `POST` | `/v1/admin/keys` | Bearer JWT (`admin`) | 新增/加密写入某厂商 API Key 并刷新内存 Key 池 |
@@ -240,6 +259,12 @@ type LLMProvider interface {
 | `POST` | `/v1/admin/keys/refresh` | Bearer JWT (`admin`) | 立即从数据库刷新 Key 池 |
 | `GET` / `PATCH` | `/v1/admin/users`、`/v1/admin/users/:id` | Bearer JWT (`admin`) | 成员列表；开通、额度、角色 |
 | `GET` / `PUT` | `/v1/admin/models`、`/v1/admin/models/:model` | Bearer JWT (`admin`) | 模型与定价管理 |
+| `GET` / `PATCH` | `/v1/admin/api-keys[/:id]` | Bearer JWT (`admin`) | 查看、停用全员的 API Key，看不到完整 Key |
+| `GET` / `PATCH` | `/v1/admin/settings` | Bearer JWT (`admin`) | 公开注册开关 |
+| `GET` / `POST` / `DELETE` | `/v1/admin/invitations[/:email]` | Bearer JWT (`admin`) | 邀请成员、撤销邀请 |
+| `GET` | `/v1/admin/audit-logs?before=` | Bearer JWT (`admin`) | 操作日志，每页 50 条 |
+| `GET` | `/v1/admin/usage/export?month=YYYY-MM` | Bearer JWT (`admin`) | 导出 CSV 明细 |
+| `GET` | `/site/config` | 无 | 官网所需的公开配置 |
 
 #### `POST /v1/chat/stream` 统一请求体示例
 
@@ -297,6 +322,25 @@ data: {"code":"upstream_error","message":"模型服务异常，请稍后重试",
 - 每 15 秒发送一次 `: ping` 注释行保持连接。
 - 流开始前的错误（鉴权、额度、参数）以普通 HTTP 状态码加 `{"code","message"}` 返回。
 
+### 3.8 OpenAI 兼容接口
+
+与 App 对话共用模型、Key 池、额度和计费，差别如下：
+
+- **不保存内容**：只记录用量。
+- **断开即停止**：客户端断开后立即停止生成，已生成部分照常计费。`/v1/chat/stream` 则会继续生成。
+- **额度**：计入 Key 所有者的每月额度，同时检查这把 Key 自己的上限。成员被停用后，他的 Key 全部失效。
+- **并发**：由 `MAX_API_CONCURRENT_PER_USER` 单独限制。
+- **错误**：使用 OpenAI 的错误格式。额度用完返回 429 `insufficient_quota`，并带 `X-Should-Retry: false`，SDK 不会反复重试。
+
+| 不支持 | 处理 |
+| :--- | :--- |
+| `n` ≠ 1、`logprobs`、`previous_response_id`、`background` | 返回 400 |
+| 远程图片 URL、`file_id` | 返回 400，只接受 base64 data URL，避免网关被用来访问内网 |
+| OpenAI 托管工具（如 `web_search`） | Responses 忽略，Chat Completions 返回 400 |
+| Claude 的 JSON 输出 | 通过提示词要求，不保证符合 Schema |
+| Claude 的 `temperature` > 1，或同时传 `top_p` | 前者按 1 处理，后者忽略 `top_p` |
+| Gemini 同时使用工具与 JSON 输出 | 忽略 JSON 格式 |
+
 ---
 
 ## 4. 第三步：Flutter 客户端设计（统一模型选择 + 本地工具）
@@ -338,7 +382,7 @@ lib/
 
 ### 4.3 Flutter 统一 SSE 流解析（含 `tool_call`）
 
-实现见 [`sse.dart`](client/lib/services/sse.dart)。使用 `package:http`：它在 Web 端基于 fetch，能够流式读取响应。
+实现见 [`sse.dart`](app/lib/services/sse.dart)。使用 `package:http`：它在 Web 端基于 fetch，能够流式读取响应。
 
 流在 `done` / `error` 之前断开时，客户端轮询 `chat_requests`，等服务端生成结束后重新加载消息，不会重发请求。
 
@@ -367,8 +411,10 @@ curl http://127.0.0.1:8080/health
 
 ### 5.2 验收检查清单
 
-- [ ] **Supabase**：7 张表（含 `model_pricing` 和 `provider_keys`）建好、RLS 已开启、普通用户无法直接查询 `provider_keys`。
+- [ ] **Supabase**：11 张表（含 `model_pricing` 和 `provider_keys`）建好、RLS 已开启、普通用户无法直接查询 `provider_keys`。
 - [ ] **多 Key 加密与轮询**：为至少一家 Provider 录入 2 个 Key，模拟其中一个返回 `429`，确认首包前能自动冷却并切到备用 Key。
 - [ ] **跨模型切换**：同一会话先用 Claude 提问，再切换到 GPT / Gemini 继续追问，上下文连贯且前端无任何异常。
 - [ ] **多模态与能力拦截**：上传图片/PDF 测试各模型表现；不支持的附件类型能给出清晰提示。
+- [ ] **API Key**：用 Cherry Studio 或 OpenAI SDK 调用三家模型；停用 Key 后立即返回 401。
+- [ ] **注册开关**：关闭时未受邀邮箱无法注册；受邀者打开链接、设置密码后可直接使用。
 - [ ] **精确记账与对账**：生成中断时服务端仍能落库；`admin` 在 `/v1/admin/usage` 能分别按“成员”、“模型”、“Provider”核对总 Token 与费用。

@@ -24,7 +24,11 @@ type Config struct {
 	KeyCooldown          time.Duration
 	GenerationTimeout    time.Duration
 	MaxConcurrentPerUser int
-	AllowInsecureURLs    bool // 允许 http:// 的 base_url，仅限本地开发
+	// API 调用单独计数，不与 App 对话争抢并发
+	MaxAPIConcurrentPerUser int
+	PublishableKey          string // 提供给官网登录使用，可公开
+	PublicURL               string // 官网地址，用于邀请邮件的跳转；为空时使用 Supabase 的 site_url
+	AllowInsecureURLs       bool   // 允许 http:// 的 base_url，仅限本地开发
 }
 
 func Load() (Config, error) {
@@ -48,16 +52,19 @@ func Load() (Config, error) {
 		return n
 	}
 	c := Config{
-		Port:                 os.Getenv("PORT"),
-		SupabaseURL:          strings.TrimRight(req("SUPABASE_URL"), "/"),
-		ServiceRoleKey:       req("SUPABASE_SERVICE_ROLE_KEY"),
-		JWTSecret:            os.Getenv("SUPABASE_JWT_SECRET"),
-		DatabaseURL:          req("DATABASE_URL"),
-		MaxHistoryMessages:   num("MAX_HISTORY_MESSAGES", 20),
-		KeyCooldown:          time.Duration(num("KEY_COOLDOWN_SECONDS", 60)) * time.Second,
-		GenerationTimeout:    time.Duration(num("GENERATION_TIMEOUT_SECONDS", 600)) * time.Second,
-		MaxConcurrentPerUser: num("MAX_CONCURRENT_PER_USER", 3),
-		AllowInsecureURLs:    os.Getenv("ALLOW_INSECURE_UPSTREAM") == "true",
+		Port:                    os.Getenv("PORT"),
+		SupabaseURL:             strings.TrimRight(req("SUPABASE_URL"), "/"),
+		ServiceRoleKey:          req("SUPABASE_SERVICE_ROLE_KEY"),
+		JWTSecret:               os.Getenv("SUPABASE_JWT_SECRET"),
+		DatabaseURL:             req("DATABASE_URL"),
+		MaxHistoryMessages:      num("MAX_HISTORY_MESSAGES", 20),
+		KeyCooldown:             time.Duration(num("KEY_COOLDOWN_SECONDS", 60)) * time.Second,
+		GenerationTimeout:       time.Duration(num("GENERATION_TIMEOUT_SECONDS", 600)) * time.Second,
+		MaxConcurrentPerUser:    num("MAX_CONCURRENT_PER_USER", 3),
+		MaxAPIConcurrentPerUser: num("MAX_API_CONCURRENT_PER_USER", 10),
+		PublishableKey:          os.Getenv("SUPABASE_PUBLISHABLE_KEY"),
+		PublicURL:               strings.TrimRight(os.Getenv("PUBLIC_URL"), "/"),
+		AllowInsecureURLs:       os.Getenv("ALLOW_INSECURE_UPSTREAM") == "true",
 	}
 	if c.Port == "" {
 		c.Port = "8080"

@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -22,7 +25,7 @@ func (s *Server) adminUsage(c *gin.Context) {
 		return
 	}
 	out := gin.H{"month": month}
-	for _, d := range []string{"total", "user", "model", "provider", "key"} {
+	for _, d := range []string{"total", "user", "model", "provider", "key", "api_key", "day"} {
 		rows, err := s.store.Usage(c.Request.Context(), d, month, "")
 		if err != nil {
 			failErr(c, err)
@@ -124,7 +127,7 @@ func (s *Server) createKey(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
-	s.audit(c, "key.create", k.ID)
+	s.audit(c, "key.create", k.Provider+" / "+k.Label, gin.H{"id": k.ID})
 	s.reloadPool(c)
 	c.JSON(http.StatusCreated, maskKey(k))
 }
@@ -144,7 +147,10 @@ func (s *Server) patchKey(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
-	s.audit(c, "key.update", id)
+	if r.ProxyURL != nil { // 代理地址可能带密码
+		r.ProxyURL = maskKey(k).ProxyURL
+	}
+	s.audit(c, "key.update", k.Provider+" / "+k.Label, r)
 	s.reloadPool(c)
 	c.JSON(http.StatusOK, maskKey(k))
 }
@@ -154,11 +160,12 @@ func (s *Server) deleteKey(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteKey(c.Request.Context(), id); err != nil {
+	name, err := s.store.DeleteKey(c.Request.Context(), id)
+	if err != nil {
 		failErr(c, err)
 		return
 	}
-	s.audit(c, "key.delete", id)
+	s.audit(c, "key.delete", name, nil)
 	s.reloadPool(c)
 	c.Status(http.StatusNoContent)
 }
@@ -204,7 +211,7 @@ func (s *Server) patchUser(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
-	s.audit(c, "user.update", id)
+	s.audit(c, "user.update", p.Email, r)
 	c.JSON(http.StatusOK, p)
 }
 
@@ -235,14 +242,27 @@ func (s *Server) putModel(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
-	s.audit(c, "model.put", m.Model)
+	s.audit(c, "model.put", m.Model, m)
 	c.JSON(http.StatusOK, m)
 }
 
 // ---- 辅助 ----
 
-func (s *Server) audit(c *gin.Context, action, target string) {
-	slog.Info("管理操作", "action", action, "target", target, "admin", profile(c).ID)
+// audit 记录管理操作。detail 中的 null 字段表示未修改，会被去掉；不得包含密钥。
+func (s *Server) audit(c *gin.Context, action, target string, detail any) {
+	b, _ := json.Marshal(detail)
+	var m map[string]any
+	json.Unmarshal(b, &m)
+	maps.DeleteFunc(m, func(_ string, v any) bool { return v == nil })
+	if b, _ = json.Marshal(m); m == nil {
+		b = []byte("{}")
+	}
+	p := profile(c)
+	slog.Info("管理操作", "action", action, "target", target, "admin", p.Email)
+	// 操作已经生效，客户端断开也要记下来
+	if err := s.store.AddAudit(context.WithoutCancel(c.Request.Context()), p.ID, p.Email, action, target, b); err != nil {
+		slog.Error("写入操作日志失败", "action", action, "target", target, "admin", p.Email, "err", err)
+	}
 }
 
 func bind(c *gin.Context, dst any) bool {

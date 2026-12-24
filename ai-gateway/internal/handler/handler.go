@@ -5,15 +5,19 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/Babanmei/magpie/ai-gateway/internal/config"
 	"github.com/Babanmei/magpie/ai-gateway/internal/db"
+	"github.com/Babanmei/magpie/ai-gateway/internal/gotrue"
 	"github.com/Babanmei/magpie/ai-gateway/internal/keypool"
 	"github.com/Babanmei/magpie/ai-gateway/internal/llm"
 	"github.com/Babanmei/magpie/ai-gateway/internal/middleware"
 	"github.com/Babanmei/magpie/ai-gateway/internal/storage"
+	"github.com/Babanmei/magpie/ai-gateway/web"
 )
 
 type Server struct {
@@ -23,11 +27,17 @@ type Server struct {
 	files     *storage.Client
 	providers map[string]llm.LLMProvider
 	runs      *runs
+	verifier  *middleware.Verifier
+	auth      *gotrue.Client
+	rpm       *rpmLimiter
+	sigs      *signatures
 }
 
 func New(cfg config.Config, store *db.Store, pool *keypool.Pool) *Server {
 	return &Server{cfg: cfg, store: store, pool: pool, files: storage.New(cfg.SupabaseURL, cfg.ServiceRoleKey),
-		providers: llm.Providers(), runs: newRuns()}
+		providers: llm.Providers(), runs: newRuns(), verifier: middleware.NewVerifier(cfg.SupabaseURL, cfg.JWTSecret),
+		auth: gotrue.New(cfg.SupabaseURL, cfg.ServiceRoleKey),
+		rpm:  &rpmLimiter{hits: map[string][]time.Time{}}, sigs: &signatures{m: map[string]*llm.ProviderMeta{}}}
 }
 
 func (s *Server) Router() *gin.Engine {
@@ -43,8 +53,35 @@ func (s *Server) Router() *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	v1 := r.Group("/v1", middleware.Auth(middleware.NewVerifier(s.cfg.SupabaseURL, s.cfg.JWTSecret)), s.requireActive)
-	v1.GET("/models", s.listModels)
+	// OpenAI 兼容接口，使用 API Key
+	oa := r.Group("/v1", openAICORS, s.openAIAuth)
+	oa.POST("/chat/completions", s.chatCompletions)
+	oa.POST("/responses", s.responses)
+	oa.GET("/models/*model", s.oaGetModel)
+	for _, p := range []string{"/v1/chat/completions", "/v1/responses", "/v1/models", "/v1/models/*model"} {
+		r.OPTIONS(p, openAICORS)
+	}
+
+	jwt := middleware.Auth(s.verifier)
+	// 同一路径按凭证类型返回两种格式：API Key 得到 OpenAI 格式，登录用户得到 App 使用的格式
+	r.GET("/v1/models", openAICORS, func(c *gin.Context) {
+		steps := []gin.HandlerFunc{jwt, s.requireActive, s.listModels}
+		if strings.HasPrefix(bearer(c), apiKeyPrefix) {
+			steps = []gin.HandlerFunc{s.openAIAuth, s.oaModels}
+		}
+		for _, f := range steps {
+			if f(c); c.IsAborted() {
+				return
+			}
+		}
+	})
+
+	v1 := r.Group("/v1", jwt, s.requireActive)
+	v1.GET("/me", func(c *gin.Context) { c.JSON(http.StatusOK, profile(c)) })
+	v1.GET("/me/api-keys", s.myAPIKeys)
+	v1.POST("/me/api-keys", s.createAPIKey)
+	v1.PUT("/me/api-keys/:id", s.updateAPIKey)
+	v1.DELETE("/me/api-keys/:id", s.deleteAPIKey)
 	v1.GET("/me/usage", s.myUsage)
 	v1.POST("/chat/stream", s.chatStream)
 	v1.POST("/chat/requests/:id/cancel", s.cancelChat)
@@ -60,7 +97,39 @@ func (s *Server) Router() *gin.Engine {
 	a.PATCH("/users/:id", s.patchUser)
 	a.GET("/models", s.adminModels)
 	a.PUT("/models/*model", s.putModel)
+	a.GET("/api-keys", s.allAPIKeys)
+	a.PATCH("/api-keys/:id", s.adminPatchAPIKey)
+	a.GET("/settings", s.getSettings)
+	a.PATCH("/settings", s.patchSettings)
+	a.GET("/invitations", s.listInvitations)
+	a.POST("/invitations", s.invite)
+	a.DELETE("/invitations/:email", s.revokeInvitation)
+	a.GET("/audit-logs", s.auditLogs)
+	a.GET("/usage/export", s.exportUsage)
+
+	r.GET("/site/config", s.siteConfig)
+	site := web.Handler(s.cfg.SupabaseURL)
+	r.NoRoute(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+			oaFail(c, http.StatusNotFound, "not_found", "接口不存在: "+c.Request.Method+" "+c.Request.URL.Path)
+			return
+		}
+		site.ServeHTTP(c.Writer, c.Request)
+	})
 	return r
+}
+
+// openAICORS 允许网页版客户端直接调用。凭证是显式携带的 Bearer Key 而非 Cookie，放开来源不会带来跨站风险。
+func openAICORS(c *gin.Context) {
+	c.Header("Access-Control-Allow-Origin", "*")
+	c.Header("Access-Control-Expose-Headers", "X-Request-Id, Retry-After")
+	if c.Request.Method == http.MethodOptions {
+		if h := c.GetHeader("Access-Control-Request-Headers"); h != "" {
+			c.Header("Access-Control-Allow-Headers", h)
+		}
+		c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		c.AbortWithStatus(http.StatusNoContent)
+	}
 }
 
 func fail(c *gin.Context, status int, code, msg string) {
