@@ -32,6 +32,9 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	if err := loadDotEnv(); err != nil {
+		return Config{}, fmt.Errorf("读取 .env 失败: %w", err)
+	}
 	var errs []error
 	req := func(k string) string {
 		v := os.Getenv(k)

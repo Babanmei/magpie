@@ -17,20 +17,6 @@ function Nav({ signedIn }: { signedIn: boolean }) {
 
 const Foot = () => <footer className="site-foot"><Bird /><span>Magpie，团队自用的大模型网关</span><Link to="/docs">接入文档</Link></footer>;
 
-/** 鹊桥：喜鹊沿弧线排开，把客户端与三家厂商连起来。 */
-function Bridge() {
-  const n = 11;
-  return (
-    <div className="bridge" role="img" aria-label="喜鹊搭成的桥，左端是你的客户端，右端是 Claude、GPT 和 Gemini">
-      {Array.from({ length: n }, (_, i) => {
-        const t = i / (n - 1);
-        const a = (t - 0.5) * 2;
-        return <span key={i} style={{ left: `${t * 100}%`, top: `${a * a * 100}%`, rotate: `${a * 24}deg`, animationDelay: `${i * 70}ms` }}><Bird /></span>;
-      })}
-    </div>
-  );
-}
-
 export function Home({ signedIn }: { signedIn: boolean }) {
   useEffect(() => { document.title = 'Magpie · 团队大模型网关'; }, []);
   const groups = Object.entries(vendor).map(([id, name]) => ({ name, models: site.models.filter((m) => m.provider === id) })).filter((g) => g.models.length);
@@ -46,7 +32,6 @@ export function Home({ signedIn }: { signedIn: boolean }) {
             <Link className="button ghost" to="/docs">查看接入方法</Link>
           </div>
         </main>
-        <Bridge />
         <div className="banks">
           <dl>
             <div><dt>Base URL</dt><dd><code>{base}</code><Copy text={base} /></dd></div>
