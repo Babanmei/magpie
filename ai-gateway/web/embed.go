@@ -46,6 +46,7 @@ func Handler(supabaseURL string) http.Handler {
 		}
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK) // gin 的 NoRoute 默认是 404
 		w.Write(index)
 	})
 }

@@ -28,6 +28,12 @@ class GatewayService {
 
   void close() => _client.close();
 
+  /// 是否开放注册。登录前调用，不带凭证。
+  Future<bool> publicSignup() async {
+    final res = await _client.get(Uri.parse('$baseUrl/site/config'));
+    return res.statusCode == 200 && (jsonDecode(res.body) as Map<String, dynamic>)['public_signup'] == true;
+  }
+
   Future<http.StreamedResponse> _send(String method, String path, [Object? body]) async {
     final req = http.Request(method, Uri.parse('$baseUrl$path'));
     req.headers['Authorization'] = 'Bearer ${await token()}';

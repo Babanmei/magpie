@@ -54,7 +54,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) {
+    final canSignUp = ref.watch(publicSignupProvider).valueOrNull ?? false;
+    return Scaffold(
         body: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
@@ -81,14 +83,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   if (_message != null) ...[const SizedBox(height: 12), Text(_message!)],
                   const SizedBox(height: 20),
                   FilledButton(onPressed: _busy ? null : _submit, child: Text(_signUp ? '注册' : '登录')),
-                  TextButton(
-                    onPressed: () => setState(() => _signUp = !_signUp),
-                    child: Text(_signUp ? '已有账号，去登录' : '注册账号'),
-                  ),
+                  if (_signUp || canSignUp)
+                    TextButton(
+                      onPressed: () => setState(() => _signUp = !_signUp),
+                      child: Text(_signUp ? '已有账号，去登录' : '注册账号'),
+                    ),
                 ]),
               ),
             ),
           ),
         ),
       );
+  }
 }

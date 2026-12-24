@@ -279,7 +279,7 @@ func (s *Server) exportUsage(c *gin.Context) {
 	c.Header("Content-Disposition", `attachment; filename="magpie-usage-`+month+`.csv"`)
 	c.Writer.WriteString("\ufeff") // 让 Excel 按 UTF-8 打开
 	w := csv.NewWriter(c.Writer)
-	w.Write([]string{"时间(UTC)", "成员", "API Key", "厂商", "模型", "厂商 Key", "输入", "输出", "缓存读取", "缓存写入", "计费 Token", "成本(USD)", "估算"})
+	w.Write([]string{"时间(UTC)", "成员", "API Key", "厂商", "模型", "厂商 Key", "输入", "输出", "缓存读取", "缓存写入", "计费 Token", "费用(USD)", "估算"})
 	n := func(v int64) string { return strconv.FormatInt(v, 10) }
 	err := s.store.EachUsageLog(c.Request.Context(), month, func(l db.UsageLog) error {
 		return w.Write([]string{l.CreatedAt.UTC().Format("2006-01-02 15:04:05"), csvSafe(l.Email), csvSafe(l.APIKey), l.Provider, csvSafe(l.Model), csvSafe(l.ProviderKey),

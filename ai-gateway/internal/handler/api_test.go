@@ -401,7 +401,12 @@ func TestAuditExportAndSite(t *testing.T) {
 	}
 	res, body := get("/site/config")
 	e.want(res.StatusCode == 200 && !strings.Contains(body, "svc"), "%s", body)
-	res, _ = get("/console/keys")
+	res, body = get("/console/keys")
+	want := 404 // 未构建官网时
+	if _, err := os.Stat("../../web/static/index.html"); err == nil {
+		want = 200
+	}
+	e.want(res.StatusCode == want, "%d %s", res.StatusCode, body)
 	e.want(strings.Contains(res.Header.Get("Content-Security-Policy"), "script-src 'self'"), "缺少 CSP")
 	res, _ = get("/assets/../../go.mod")
 	e.want(res.StatusCode != 200 || strings.Contains(res.Header.Get("Content-Type"), "html"), "路径穿越")
