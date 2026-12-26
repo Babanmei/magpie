@@ -1,19 +1,22 @@
 class UsageRow {
-  const UsageRow({required this.key, required this.requests, required this.charged, required this.costMicroUsd});
+  const UsageRow({required this.key, required this.requests, required this.charged, required this.costCnyFen, this.costMicroUsd = 0});
 
   factory UsageRow.fromJson(Map<String, dynamic> j) => UsageRow(
         key: j['key'] as String? ?? '',
         requests: j['requests'] as int,
         charged: j['charged_tokens'] as int,
-        costMicroUsd: j['cost_micro_usd'] as int,
+        costCnyFen: j['cost_cny_fen'] as int? ?? 0,
+        costMicroUsd: j['cost_micro_usd'] as int? ?? 0,
       );
 
   final String key;
   final int requests;
   final int charged;
+  final int costCnyFen;
+  // 旧历史 USD 字段仅作兼容；新请求的费用始终使用人民币分。
   final int costMicroUsd;
 
-  String get cost => '\$${(costMicroUsd / 1000000).toStringAsFixed(4)}';
+  String get cost => '¥${(costCnyFen / 100).toStringAsFixed(2)}';
 }
 
 List<UsageRow> _rows(Object? v) =>

@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	magpieCrypto "github.com/Babanmei/magpie/ai-gateway/internal/crypto"
 )
 
 const (
@@ -32,6 +35,7 @@ var Kinds = map[string]string{"image/png": "image", "image/jpeg": "image", "imag
 
 type Client struct {
 	base, key string
+	master    []byte
 	http      *http.Client
 
 	mu    sync.Mutex
@@ -40,9 +44,13 @@ type Client struct {
 	size  int
 }
 
-func New(supabaseURL, serviceKey string) *Client {
-	return &Client{base: supabaseURL + "/storage/v1/object/", key: serviceKey,
+func New(supabaseURL, serviceKey string, master ...[]byte) *Client {
+	c := &Client{base: supabaseURL + "/storage/v1/object/", key: serviceKey,
 		http: &http.Client{Timeout: 60 * time.Second}, cache: map[string]string{}}
+	if len(master) > 0 {
+		c.master = master[0]
+	}
+	return c
 }
 
 // CheckPath 要求路径严格为 {userID}/{conversationID}/{filename}。
@@ -63,11 +71,8 @@ func (c *Client) Fetch(ctx context.Context, path, mime string) (string, error) {
 	if ok {
 		return data, nil
 	}
-	segs := strings.Split(path, "/")
-	for i := range segs {
-		segs[i] = url.PathEscape(segs[i])
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+Bucket+"/"+strings.Join(segs, "/"), nil)
+	objectURL := c.objectURL(path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, objectURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -91,12 +96,80 @@ func (c *Client) Fetch(ctx context.Context, path, mime string) (string, error) {
 	if len(raw) > MaxFileBytes {
 		return "", ErrTooLarge
 	}
+	if bytes.HasPrefix(raw, []byte("v1:")) {
+		if len(c.master) == 0 {
+			return "", errors.New("未配置附件解密主密钥")
+		}
+		plain, err := magpieCrypto.Decrypt(c.master, string(raw), "attachment:"+path)
+		if err != nil {
+			return "", err
+		}
+		raw = []byte(plain)
+	}
 	if http.DetectContentType(raw) != mime {
 		return "", ErrWrongType
 	}
 	data = base64.StdEncoding.EncodeToString(raw)
 	c.put(path, data)
 	return data, nil
+}
+
+func (c *Client) objectURL(path string) string {
+	segs := strings.Split(path, "/")
+	for i := range segs {
+		segs[i] = url.PathEscape(segs[i])
+	}
+	return c.base + Bucket + "/" + strings.Join(segs, "/")
+}
+
+// Put 上传加密后的附件；明文只在内存中短暂存在。
+func (c *Client) Put(ctx context.Context, path, mime string, raw []byte) error {
+	if len(raw) > MaxFileBytes {
+		return ErrTooLarge
+	}
+	if len(c.master) == 0 {
+		return errors.New("未配置附件加密主密钥")
+	}
+	encrypted, err := magpieCrypto.Encrypt(c.master, string(raw), "attachment:"+path)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.objectURL(path), bytes.NewReader([]byte(encrypted)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	req.Header.Set("apikey", c.key)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("x-upsert", "true")
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
+		return fmt.Errorf("Storage 上传返回 %d", res.StatusCode)
+	}
+	return nil
+}
+
+// Delete 删除一个附件对象。
+func (c *Client) Delete(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.objectURL(path), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	req.Header.Set("apikey", c.key)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("Storage 删除返回 %d", res.StatusCode)
+	}
+	return nil
 }
 
 func (c *Client) put(path, data string) {

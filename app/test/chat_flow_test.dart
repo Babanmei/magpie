@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,16 +19,13 @@ class FakeDb implements SupabaseService {
   List<Conversation> convs = [];
   List<ChatMessage> saved = [];
 
-  @override
   Future<List<Conversation>> conversations() async => convs;
-  @override
   Future<Conversation> createConversation(String model) async {
     final c = Conversation(id: 'c1', title: '新对话', model: model);
     convs = [c];
     return c;
   }
 
-  @override
   Future<List<ChatMessage>> messages(String id) async => saved;
   @override
   dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
@@ -37,6 +35,23 @@ class FakeGateway implements GatewayService {
   FakeGateway(this.reply);
   final Stream<SseEvent> Function(Map<String, dynamic> body) reply;
   final bodies = <Map<String, dynamic>>[];
+  FakeDb? db;
+
+  @override
+  Future<List<Conversation>> conversations() async => db!.conversations();
+  @override
+  Future<Conversation> createConversation(String model) => db!.createConversation(model);
+  @override
+  Future<List<ChatMessage>> messages(String id) => db!.messages(id);
+  @override
+  Future<void> updateConversation(String id, Map<String, dynamic> values) async {}
+  @override
+  Future<void> deleteConversation(String id) async {}
+  @override
+  Future<bool> isGenerating(String id) async => false;
+  @override
+  Future<Attachment> upload(String id, String name, Uint8List bytes) =>
+      throw UnimplementedError();
 
   @override
   Stream<SseEvent> chat(Map<String, dynamic> body) {
@@ -68,6 +83,7 @@ void main() {
   Future<FakeGateway> pump(WidgetTester t, Stream<SseEvent> Function(Map<String, dynamic>) reply) async {
     db = FakeDb();
     final gw = FakeGateway(reply);
+    gw.db = db;
     await t.pumpWidget(ProviderScope(
       overrides: [
         supabaseServiceProvider.overrideWithValue(db),

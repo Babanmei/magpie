@@ -221,14 +221,14 @@ type UsageLog struct {
 	Email, APIKey                         string
 	Provider, Model, ProviderKey          string
 	Input, Output, CacheRead, CacheCreate int64
-	Charged, Cost                         int64
+	Charged, Cost, CostCNY                int64
 	Estimated                             bool
 }
 
 // EachUsageLog 逐行回调，避免把整月流水读进内存。
 func (s *Store) EachUsageLog(ctx context.Context, month string, fn func(UsageLog) error) error {
 	rows, _ := s.pool.Query(ctx, `select created_at, user_email, api_key_name, provider, model, provider_key_label, input_tokens::bigint,
-		output_tokens::bigint, cache_read_tokens::bigint, cache_creation_tokens::bigint, charged_tokens, cost_micro_usd, is_estimated
+		output_tokens::bigint, cache_read_tokens::bigint, cache_creation_tokens::bigint, charged_tokens, cost_micro_usd, charge_cny_fen, is_estimated
 		from public.usage_logs where billing_month = coalesce(nullif($1,''), public.current_billing_month()) order by id`, month)
 	defer rows.Close()
 	for rows.Next() {

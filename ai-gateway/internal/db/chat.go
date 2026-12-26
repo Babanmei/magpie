@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Babanmei/magpie/ai-gateway/internal/llm"
@@ -14,14 +15,17 @@ import (
 
 // 开始一次生成时可能被拒绝的原因。
 var (
-	ErrInactive          = errors.New("账号未开通")
-	ErrQuotaExceeded     = errors.New("本月额度已用完")
-	ErrTooManyRequests   = errors.New("同时进行的对话过多")
-	ErrConversationBusy  = errors.New("该会话正在生成中")
-	ErrDuplicateRequest  = errors.New("重复的 request_id")
-	ErrToolMismatch      = errors.New("tool_results 与待处理的工具调用不一致")
-	ErrTooManyToolRounds = errors.New("连续工具调用轮数过多")
-	ErrKeyQuotaExceeded  = errors.New("该 API Key 的本月额度已用完")
+	ErrInactive                 = errors.New("账号未开通")
+	ErrQuotaExceeded            = errors.New("本月额度已用完")
+	ErrTooManyRequests          = errors.New("同时进行的对话过多")
+	ErrConversationBusy         = errors.New("该会话正在生成中")
+	ErrDuplicateRequest         = errors.New("重复的 request_id")
+	ErrToolMismatch             = errors.New("tool_results 与待处理的工具调用不一致")
+	ErrTooManyToolRounds        = errors.New("连续工具调用轮数过多")
+	ErrKeyQuotaExceeded         = errors.New("该 API Key 的本月额度已用完")
+	ErrPricingRequired          = errors.New("模型尚未配置完整的 CNY 价格")
+	ErrInsufficientBalance      = errors.New("余额不足，请先充值")
+	ErrProviderKeyQuotaExceeded = errors.New("贡献 Key 的本月 Token 额度已用完")
 )
 
 const maxToolRounds = 25
@@ -46,21 +50,31 @@ type BeginResult struct {
 // BeginChat 在一个事务内完成：配额检查与预占、归属校验、会话加锁、写入消息、读取历史。
 func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := p.Model.ValidatePricing(); err != nil {
+			return err
+		}
 		available, running, err := admit(ctx, tx, p.UserID, false)
 		if err != nil {
 			return err
 		}
 
 		var title string
-		var system *string
-		err = tx.QueryRow(ctx, `select title, system_prompt from public.conversations where id = $1 and user_id = $2 for update`,
-			p.ConversationID, p.UserID).Scan(&title, &system)
+		var titleEncrypted, system, systemEncrypted *string
+		err = tx.QueryRow(ctx, `select title, title_encrypted, system_prompt, system_prompt_encrypted
+			from public.conversations where id = $1 and user_id = $2 for update`, p.ConversationID, p.UserID).
+			Scan(&title, &titleEncrypted, &system, &systemEncrypted)
 		if err != nil {
 			return mapErr(err)
 		}
-		if system != nil {
-			res.SystemPrompt = *system
+		res.SystemPrompt, err = s.decryptText(systemEncrypted, textValue(system), conversationAAD(p.ConversationID, "system_prompt"))
+		if err != nil {
+			return err
 		}
+		titleText, err := s.decryptText(titleEncrypted, title, conversationAAD(p.ConversationID, "title"))
+		if err != nil {
+			return err
+		}
+
 		// 先查重复与互斥，再查配额：重发同一请求应得到准确的原因
 		var dup, busy bool
 		if err := tx.QueryRow(ctx, `select exists(select 1 from public.chat_requests where id = $1),
@@ -82,23 +96,42 @@ func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, 
 		role := "user"
 		if len(p.ToolResults) > 0 {
 			role = "tool"
-			if err := checkToolResults(ctx, tx, p); err != nil {
+			if err := s.checkToolResults(ctx, tx, p); err != nil {
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, `insert into public.messages (conversation_id, user_id, request_id, role, content_text, attachments, tool_results)
-			values ($1,$2,$3,$4,$5,$6,$7) returning id::text`,
-			p.ConversationID, p.UserID, p.RequestID, role, p.Text, jsonArr(p.Attachments), jsonArr(p.ToolResults)).Scan(&res.MessageID); err != nil {
+		messageID := uuid.NewString()
+		contentEnc, attachmentsEnc, callsEnc, resultsEnc, err := s.EncryptMessageFields(messageID, p.Text, p.Attachments, nil, p.ToolResults)
+		if err != nil {
 			return err
 		}
-		if role == "user" && title == "新对话" {
-			title = makeTitle(p)
+		if _, err := tx.Exec(ctx, `insert into public.messages
+			(id, conversation_id, user_id, request_id, role, content_text, attachments, tool_results,
+			 content_encrypted, attachments_encrypted, tool_calls_encrypted, tool_results_encrypted)
+			values ($1,$2,$3,$4,$5,'','[]'::jsonb,'[]'::jsonb,$6,$7,$8,$9)`,
+			messageID, p.ConversationID, p.UserID, p.RequestID, role, nullableEncrypted(contentEnc), nullableEncrypted(attachmentsEnc),
+			nullableEncrypted(callsEnc), nullableEncrypted(resultsEnc)); err != nil {
+			return err
 		}
-		if _, err := tx.Exec(ctx, `update public.conversations set model = $2, title = $3 where id = $1`, p.ConversationID, p.Model.Model, title); err != nil {
+		res.MessageID = messageID
+		if role == "user" && titleText == "新对话" {
+			titleText = makeTitle(p)
+		}
+		titleEncryptedValue, err := s.encryptText(titleText, conversationAAD(p.ConversationID, "title"))
+		if err != nil {
+			return err
+		}
+		systemEncryptedValue, err := s.encryptText(res.SystemPrompt, conversationAAD(p.ConversationID, "system_prompt"))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update public.conversations set model = $2, title = '', title_encrypted = $3,
+			system_prompt = null, system_prompt_encrypted = $4 where id = $1`, p.ConversationID, p.Model.Model,
+			titleEncryptedValue, nullableEncrypted(systemEncryptedValue)); err != nil {
 			return err
 		}
 
-		hist, err := loadHistory(ctx, tx, p.ConversationID, p.MaxHistory)
+		hist, err := s.loadHistory(ctx, tx, p.ConversationID, p.MaxHistory)
 		if err != nil {
 			return err
 		}
@@ -106,14 +139,38 @@ func (s *Store) BeginChat(ctx context.Context, p BeginParams) (res BeginResult, 
 		res.EstimatedInput = EstimateInput(res.History, res.SystemPrompt)
 		// 预占不超过剩余额度：额度快用完时仍可发最后一条，超支最多为一次请求
 		reserve := min(available, max(1, p.Model.Charge(int64(res.EstimatedInput+p.Model.MaxOutputTokens))))
-		_, err = tx.Exec(ctx, `insert into public.chat_requests (id, user_id, conversation_id, model, reserved_tokens, expires_at)
-			values ($1,$2,$3,$4,$5, now() + $6)`, p.RequestID, p.UserID, p.ConversationID, p.Model.Model, reserve, p.TTL)
+		wallet := p.Model.Cost(llm.Usage{InputTokens: res.EstimatedInput, OutputTokens: p.Model.MaxOutputTokens})
+		if err := checkWalletReserve(ctx, tx, p.UserID, wallet); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into public.chat_requests
+			(id, user_id, conversation_id, model, reserved_tokens, reserved_cny_fen, expires_at)
+			values ($1,$2,$3,$4,$5,$6, now() + $7)`, p.RequestID, p.UserID, p.ConversationID, p.Model.Model, reserve, wallet, p.TTL)
 		if mapErr(err) == ErrConflict {
 			return ErrDuplicateRequest
 		}
 		return err
 	})
 	return res, err
+}
+
+// checkWalletReserve 在 profile 行已锁定时检查可用余额；balance 不包含进行中的预占。
+func checkWalletReserve(ctx context.Context, tx pgx.Tx, userID string, amount int64) error {
+	if amount <= 0 {
+		return nil
+	}
+	var balance, reserved int64
+	if err := tx.QueryRow(ctx, `select balance_cny_fen from public.profiles where id = $1`, userID).Scan(&balance); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `select coalesce(sum(reserved_cny_fen),0)::bigint from public.chat_requests
+		where user_id = $1 and status = 'running' and expires_at > now()`, userID).Scan(&reserved); err != nil {
+		return err
+	}
+	if balance-reserved < amount {
+		return ErrInsufficientBalance
+	}
+	return nil
 }
 
 // admit 锁住 profile 行，使同一用户的并发请求串行通过配额检查。
@@ -152,6 +209,9 @@ type BeginAPIParams struct {
 // BeginAPI 为 OpenAI 兼容接口预占额度。对话内容不落库，只登记请求本身。
 func (s *Store) BeginAPI(ctx context.Context, p BeginAPIParams) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := p.Model.ValidatePricing(); err != nil {
+			return err
+		}
 		available, running, err := admit(ctx, tx, p.UserID, true)
 		if err != nil {
 			return err
@@ -175,22 +235,38 @@ func (s *Store) BeginAPI(ctx context.Context, p BeginAPIParams) error {
 			}
 		}
 		reserve := min(available, max(1, p.Model.Charge(int64(p.EstimatedInput+p.MaxTokens))))
-		_, err = tx.Exec(ctx, `insert into public.chat_requests (id, user_id, api_key_id, model, reserved_tokens, expires_at)
-			values ($1,$2,$3,$4,$5, now() + $6)`, p.RequestID, p.UserID, p.Key.ID, p.Model.Model, reserve, p.TTL)
+		wallet := p.Model.Cost(llm.Usage{InputTokens: p.EstimatedInput, OutputTokens: p.MaxTokens})
+		if err := checkWalletReserve(ctx, tx, p.UserID, wallet); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `insert into public.chat_requests (id, user_id, api_key_id, model, reserved_tokens, reserved_cny_fen, expires_at)
+			values ($1,$2,$3,$4,$5,$6, now() + $7)`, p.RequestID, p.UserID, p.Key.ID, p.Model.Model, reserve, wallet, p.TTL)
 		return err
 	})
 }
 
 // checkToolResults 要求结果与最后一条 assistant 消息里的调用一一对应，防止伪造工具历史。
-func checkToolResults(ctx context.Context, tx pgx.Tx, p BeginParams) error {
-	var calls []llm.ToolCall
-	err := tx.QueryRow(ctx, `select tool_calls from (select role, tool_calls from public.messages
-		where conversation_id = $1 order by seq desc limit 1) m where role = 'assistant'`, p.ConversationID).Scan(&calls)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(calls) != len(p.ToolResults)) {
+func (s *Store) checkToolResults(ctx context.Context, tx pgx.Tx, p BeginParams) error {
+	var id string
+	var encrypted *string
+	var legacy []byte
+	err := tx.QueryRow(ctx, `select m.id::text, m.tool_calls_encrypted, m.tool_calls from (
+		select id, role, tool_calls, tool_calls_encrypted from public.messages
+		where conversation_id = $1 order by seq desc limit 1) m where role = 'assistant'`, p.ConversationID).
+		Scan(&id, &encrypted, &legacy)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrToolMismatch
 	}
 	if err != nil {
 		return err
+	}
+	var calls []llm.ToolCall
+	rec := messageRecord{id: id, toolCallsEnc: encrypted, toolCalls: legacy}
+	if err := s.decryptJSON(rec.toolCallsEnc, rec.toolCalls, messageAAD(rec.id, "tool_calls"), &calls); err != nil {
+		return err
+	}
+	if len(calls) != len(p.ToolResults) {
+		return ErrToolMismatch
 	}
 	for i, r := range p.ToolResults {
 		c := slices.IndexFunc(calls, func(c llm.ToolCall) bool { return c.ID == r.ToolCallID })
@@ -211,18 +287,30 @@ func checkToolResults(ctx context.Context, tx pgx.Tx, p BeginParams) error {
 	return nil
 }
 
-func loadHistory(ctx context.Context, tx pgx.Tx, conv string, limit int) ([]llm.UnifiedMessage, error) {
+func (s *Store) loadHistory(ctx context.Context, tx pgx.Tx, conv string, limit int) ([]llm.UnifiedMessage, error) {
 	// 至少回溯到最近一条 user 消息，长工具循环不会把当前问题截掉
-	rows, _ := tx.Query(ctx, `select role, content_text, attachments, tool_calls, tool_results from public.messages
-		where conversation_id = $1 and seq >= least(
+	rows, err := tx.Query(ctx, `select `+messageCols+` from public.messages m
+		where m.conversation_id = $1 and m.seq >= least(
 			(select min(seq) from (select seq from public.messages where conversation_id = $1 order by seq desc limit $2) t),
 			(select max(seq) from public.messages where conversation_id = $1 and role = 'user'))
-		order by seq`, conv, limit)
-	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (m llm.UnifiedMessage, err error) {
-		err = r.Scan(&m.Role, &m.Text, &m.Attachments, &m.ToolCalls, &m.ToolResults)
-		return
-	})
+		order by m.seq`, conv, limit)
 	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var msgs []llm.UnifiedMessage
+	for rows.Next() {
+		r, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		m, err := s.DecryptMessageForHistory(r)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return Repair(msgs), nil
@@ -306,10 +394,24 @@ func (m Model) Charge(tokens int64) int64 {
 	return (tokens*centi + 99) / 100
 }
 
-// Cost 返回微美元成本，向上取整。
+// ValidatePricing 防止未配置价格的模型被免费调用。
+func (m Model) ValidatePricing() error {
+	if !m.PricingConfigured || m.InputPrice == nil || m.OutputPrice == nil || m.CacheReadPrice == nil || m.CacheWritePrice == nil {
+		return ErrPricingRequired
+	}
+	return nil
+}
+
+// Cost 返回人民币分成本，向上取整；价格单位是分 / 1M Token。
 func (m Model) Cost(u llm.Usage) int64 {
-	n := int64(u.InputTokens)*m.InputPrice + int64(u.OutputTokens)*m.OutputPrice +
-		int64(u.CacheReadTokens)*m.CacheReadPrice + int64(u.CacheCreationTokens)*m.CacheWritePrice
+	price := func(v *int64) int64 {
+		if v == nil {
+			return 0
+		}
+		return *v
+	}
+	n := int64(u.InputTokens)*price(m.InputPrice) + int64(u.OutputTokens)*price(m.OutputPrice) +
+		int64(u.CacheReadTokens)*price(m.CacheReadPrice) + int64(u.CacheCreationTokens)*price(m.CacheWritePrice)
 	return (n + 999_999) / 1_000_000
 }
 
@@ -335,10 +437,19 @@ type FinishResult struct {
 
 // FinishChat 在一个事务内落库：assistant 消息、计费流水、配额累加、释放预占。可安全重试。
 func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResult, err error) {
+	var cleanupErr error
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := p.Model.ValidatePricing(); err != nil {
+			cleanupErr = err
+			_, execErr := tx.Exec(ctx, `update public.chat_requests set status = 'interrupted', error_code = 'price_required',
+				finished_at = now(), reserved_cny_fen = 0 where id = $1`, p.RequestID)
+			return execErr
+		}
 		// 锁顺序与 BeginChat 一致（profile → conversation），避免死锁
 		var email string
-		if err := tx.QueryRow(ctx, `select email from public.profiles where id = $1 for update`, p.UserID).Scan(&email); err != nil {
+		var balance int64
+		err := tx.QueryRow(ctx, `select email, balance_cny_fen from public.profiles where id = $1 for update`, p.UserID).Scan(&email, &balance)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				email = "(已删除成员)"
 			} else {
@@ -347,7 +458,7 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 		}
 		userExists := email != "(已删除成员)"
 		// 上次提交可能已成功但响应丢失：已记账则直接返回原结果
-		err := tx.QueryRow(ctx, `select coalesce(message_id::text,''), charged_tokens, cost_micro_usd from public.usage_logs where request_id = $1`,
+		err = tx.QueryRow(ctx, `select coalesce(message_id::text,''), charged_tokens, charge_cny_fen from public.usage_logs where request_id = $1`,
 			p.RequestID).Scan(&res.MessageID, &res.Charged, &res.Cost)
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -358,6 +469,29 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			conv = nil
+		}
+
+		if p.Usage.Total() > 0 {
+			res.Charged, res.Cost = p.Model.Charge(p.Usage.Total()), p.Model.Cost(p.Usage)
+		}
+		if userExists && res.Cost > 0 {
+			var otherReserved int64
+			if err := tx.QueryRow(ctx, `select coalesce(sum(reserved_cny_fen),0)::bigint from public.chat_requests
+				where user_id = $1 and status = 'running' and id <> $2 and expires_at > now()`, p.UserID, p.RequestID).Scan(&otherReserved); err != nil {
+				return err
+			}
+			if balance-otherReserved < res.Cost {
+				cleanupErr = ErrInsufficientBalance
+				if _, err := tx.Exec(ctx, `delete from public.messages where id = $1`, p.UserMessageID); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `update public.chat_requests set status = 'interrupted', error_code = 'insufficient_balance',
+					finished_at = now(), reserved_cny_fen = 0 where id = $1`, p.RequestID)
+				return err
+			}
+		}
 
 		var msgID *string
 		hasOutput := p.Text != "" || len(p.ToolCalls) > 0
@@ -366,14 +500,21 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 			if status == "failed" {
 				status = "interrupted"
 			}
-			if err := tx.QueryRow(ctx, `insert into public.messages (conversation_id, user_id, request_id, role, model, status, content_text, tool_calls,
-				input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
-				values ($1,$2,$3,'assistant',$4,$5,$6,$7,$8,$9,$10,$11) returning id::text`,
-				p.ConversationID, p.UserID, p.RequestID, p.Model.Model, status, p.Text, jsonArr(p.ToolCalls),
-				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens).Scan(&msgID); err != nil {
+			id := uuid.NewString()
+			contentEnc, _, callsEnc, _, err := s.EncryptMessageFields(id, p.Text, nil, p.ToolCalls, nil)
+			if err != nil {
 				return err
 			}
-			res.MessageID = *msgID
+			if _, err := tx.Exec(ctx, `insert into public.messages
+				(id, conversation_id, user_id, request_id, role, model, status, content_text, tool_calls,
+				 content_encrypted, tool_calls_encrypted, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+				values ($1,$2,$3,$4,'assistant',$5,$6,'','[]'::jsonb,$7,$8,$9,$10,$11,$12)`,
+				id, p.ConversationID, p.UserID, p.RequestID, p.Model.Model, status, nullableEncrypted(contentEnc), nullableEncrypted(callsEnc),
+				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens); err != nil {
+				return err
+			}
+			msgID = &id
+			res.MessageID = id
 		}
 		if conv != nil && !hasOutput && p.Status != "completed" {
 			// 没有任何输出就失败：撤回本次输入，客户端可以原样重发
@@ -383,36 +524,74 @@ func (s *Store) FinishChat(ctx context.Context, p FinishParams) (res FinishResul
 		}
 
 		if p.Usage.Total() > 0 {
-			res.Charged, res.Cost = p.Model.Charge(p.Usage.Total()), p.Model.Cost(p.Usage)
+			var ownerID *string
+			var shareBP int
+			err := tx.QueryRow(ctx, `select owner_id::text, revenue_share_bp from public.provider_keys where id = $1`, p.Key.ID).Scan(&ownerID, &shareBP)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				ownerID, shareBP = nil, 0
+			}
+			share := int64(0)
+			if ownerID != nil && shareBP > 0 && res.Cost > 0 {
+				// 分成按“分”四舍五入；月末汇总后由总管理员记录结算，不自动转账。
+				share = (res.Cost*int64(shareBP) + 5000) / 10000
+			}
 			var uid *string
 			if userExists {
 				uid = &p.UserID
 			}
-			tag, err := tx.Exec(ctx, `insert into public.usage_logs (request_id, user_id, user_email, conversation_id, message_id, provider, model,
-				provider_key_id, provider_key_label, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, charged_tokens, cost_micro_usd, is_estimated,
-				api_key_id, api_key_name)
-				values ($1,$2,$3,$4,$5,$6,$7,(select id from public.provider_keys where id = $8),$9,$10,$11,$12,$13,$14,$15,$16,
-				(select id from public.api_keys where id = nullif($17,'')::uuid),$18) on conflict (request_id) do nothing`,
+			var usageID int64
+			err = tx.QueryRow(ctx, `insert into public.usage_logs (request_id, user_id, user_email, conversation_id, message_id, provider, model,
+				provider_key_id, provider_key_label, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, charged_tokens,
+				cost_micro_usd, charge_cny_fen, revenue_share_cny_fen, revenue_share_bp, is_estimated, api_key_id, api_key_name)
+				values ($1,$2,$3,$4,$5,$6,$7,(select id from public.provider_keys where id = $8),$9,$10,$11,$12,$13,$14,0,$15,$16,$17,$18,
+				(select id from public.api_keys where id = nullif($19,'')::uuid),$20)
+				on conflict (request_id) do nothing returning id`,
 				p.RequestID, uid, email, conv, msgID, p.Model.Provider, p.Model.Model, p.Key.ID, p.Key.Label,
-				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens, res.Charged, res.Cost, p.Estimated, p.APIKeyID, p.APIKeyName)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() == 1 {
-				if _, err := tx.Exec(ctx, `update public.profiles set
-					tokens_used_month = $2 + case when billing_month = public.current_billing_month() then tokens_used_month else 0 end,
-					billing_month = public.current_billing_month() where id = $1`, p.UserID, res.Charged); err != nil {
+				p.Usage.InputTokens, p.Usage.OutputTokens, p.Usage.CacheReadTokens, p.Usage.CacheCreationTokens, res.Charged,
+				res.Cost, share, shareBP, p.Estimated, p.APIKeyID, p.APIKeyName).Scan(&usageID)
+			if err == nil {
+				if userExists {
+					balanceAfter := balance - res.Cost
+					if _, err := tx.Exec(ctx, `update public.profiles set
+						tokens_used_month = $2 + case when billing_month = public.current_billing_month() then tokens_used_month else 0 end,
+						billing_month = public.current_billing_month(), balance_cny_fen = $3 where id = $1`, p.UserID, res.Charged, balanceAfter); err != nil {
+						return err
+					}
+					if res.Cost > 0 {
+						if _, err := tx.Exec(ctx, `insert into public.wallet_transactions
+							(user_id, request_id, kind, amount_cny_fen, balance_after_cny_fen, note)
+							values ($1,$2,'usage',$3,$4,'模型实际用量扣款')`, p.UserID, p.RequestID, -res.Cost, balanceAfter); err != nil {
+							return err
+						}
+					}
+				}
+				if share > 0 {
+					if _, err := tx.Exec(ctx, `insert into public.revenue_shares
+						(usage_log_id, provider_key_id, owner_id, user_id, amount_cny_fen, billing_month)
+						values ($1,nullif($2,'')::uuid,$3,$4,$5,public.current_billing_month())`, usageID, p.Key.ID, ownerID, uid, share); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.Exec(ctx, `update public.provider_keys set last_used_at = now() where id = $1`, p.Key.ID); err != nil {
 					return err
 				}
-			}
-			if _, err := tx.Exec(ctx, `update public.provider_keys set last_used_at = now() where id = $1`, p.Key.ID); err != nil {
+			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
+		}
+		if cleanupErr != nil {
+			return nil
 		}
 		_, err = tx.Exec(ctx, `update public.chat_requests set status = $2, error_code = nullif($3,''), finished_at = now() where id = $1`,
 			p.RequestID, p.Status, p.ErrorCode)
 		return err
 	})
+	if err == nil && cleanupErr != nil {
+		err = cleanupErr
+	}
 	return res, err
 }
 

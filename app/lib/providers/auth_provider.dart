@@ -23,5 +23,5 @@ final userIdProvider = StreamProvider<String?>((_) =>
 
 final profileProvider = FutureProvider<Profile?>((ref) async {
   final uid = await ref.watch(userIdProvider.future);
-  return uid == null ? null : ref.read(supabaseServiceProvider).profile();
+  return uid == null ? null : ref.read(gatewayProvider).me();
 });

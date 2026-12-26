@@ -9,7 +9,6 @@ import '../models/chat_message.dart';
 import '../models/conversation.dart';
 import '../services/gateway_service.dart';
 import '../services/local_tool_executor.dart';
-import '../services/supabase_service.dart';
 import 'auth_provider.dart';
 
 /// 已选择但尚未上传的文件。
@@ -103,7 +102,6 @@ class ChatState {
 final chatProvider = NotifierProvider<ChatController, ChatState>(ChatController.new);
 
 class ChatController extends Notifier<ChatState> {
-  SupabaseService get _db => ref.read(supabaseServiceProvider);
   GatewayService get _gateway => ref.read(gatewayProvider);
 
   String? _requestId;
@@ -122,7 +120,7 @@ class ChatController extends Notifier<ChatState> {
   Future<void> refreshConversations() async {
     final epoch = _epoch;
     try {
-      final list = await _db.conversations();
+      final list = await _gateway.conversations();
       if (epoch != _epoch) return;
       final id = state.current?.id;
       state = state.copyWith(
@@ -149,7 +147,7 @@ class ChatController extends Notifier<ChatState> {
   Future<void> _reload(String id) async {
     final epoch = _epoch;
     try {
-      final list = await _db.messages(id);
+      final list = await _gateway.messages(id);
       if (epoch == _epoch && state.current?.id == id) state = state.copyWith(messages: list);
     } catch (e) {
       if (epoch == _epoch) _notify('加载消息失败：$e');
@@ -162,7 +160,7 @@ class ChatController extends Notifier<ChatState> {
     final c = state.current;
     if (c == null) return;
     try {
-      await _db.updateConversation(c.id, {'model': model});
+      await _gateway.updateConversation(c.id, {'model': model});
     } catch (e) {
       _notify('切换模型失败：$e');
     }
@@ -170,7 +168,7 @@ class ChatController extends Notifier<ChatState> {
 
   Future<void> rename(Conversation c, String title) async {
     try {
-      await _db.updateConversation(c.id, {'title': title});
+      await _gateway.updateConversation(c.id, {'title': title});
       await refreshConversations();
     } catch (e) {
       _notify('重命名失败：$e');
@@ -183,7 +181,7 @@ class ChatController extends Notifier<ChatState> {
       return;
     }
     try {
-      await _db.deleteConversation(c.id);
+      await _gateway.deleteConversation(c.id);
       if (state.current?.id == c.id) newConversation();
       state = state.copyWith(conversations: [
         for (final x in state.conversations)
@@ -203,14 +201,14 @@ class ChatController extends Notifier<ChatState> {
     try {
       var conv = state.current;
       if (conv == null) {
-        conv = await _db.createConversation(model);
+        conv = await _gateway.createConversation(model);
         if (epoch != _epoch) return;
         state = state.copyWith(current: conv, conversations: [conv, ...state.conversations], busyIn: conv.id);
       }
       final id = conv.id;
       final attachments = <Attachment>[];
       for (final f in files) {
-        attachments.add(await _db.upload(id, f.name, f.bytes));
+        attachments.add(await _gateway.upload(id, f.name, f.bytes));
       }
       if (epoch != _epoch) return;
       if (state.current?.id == id) {
@@ -346,7 +344,7 @@ class ChatController extends Notifier<ChatState> {
       await Future<void>.delayed(const Duration(seconds: 3));
       if (epoch != _epoch || _stopped) return;
       try {
-        if (!await _db.isGenerating(convId)) return;
+        if (!await _gateway.isGenerating(convId)) return;
       } catch (_) {
         // 网络尚未恢复，继续等待
       }

@@ -14,7 +14,7 @@
 | `app/` | Flutter 客户端 |
 | `deploy/` | Docker Compose 与 Nginx 配置 |
 
-1. **数据库**：按 2.4 节执行迁移（`magpie` 项目已执行完毕）。
+1. **数据库**：按 2.4 节执行迁移；生产前先备份并确认历史聊天清理范围。
 2. **首个管理员**：系统里还没有成员时允许注册。在官网或客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
    ```sql
    update public.profiles set is_active = true, role = 'admin' where email = '你的邮箱';
@@ -51,11 +51,12 @@
 
 ```text
 [Flutter Client (iOS / Android / Desktop / Web)]
-  ├── 1. 登录与管理会话：使用 supabase_flutter 直连 Supabase (受 RLS 保护)
+  ├── 1. 登录与 Token 刷新：仅使用 supabase_flutter 直连 Supabase Auth
   ├── 2. 统一模型选择：启动时拉取 GET /v1/models，切模型仅更新会话的 model 字段
-  ├── 3. 上传图片 / PDF：上传至 Supabase Storage (按 user_id 目录隔离)
-  ├── 4. 发起对话请求：携带 Supabase JWT 请求 Go 网关 (统一 SSE 事件流)
-  └── 5. (可选) 本地文件执行器：仅在授权工作区目录内执行 read/write/list 工具调用
+  ├── 3. 上传图片 / PDF：经网关上传，由网关加密后写入私有 Storage
+  ├── 4. 会话、消息、附件和钱包：全部经网关访问，不直连聊天表或 Storage
+  ├── 5. 发起对话请求：携带 Supabase JWT 请求 Go 网关 (统一 SSE 事件流)
+  └── 6. (可选) 本地文件执行器：仅在授权工作区目录内执行 read/write/list 工具调用
             │
             ▼  HTTPS / SSE (统一事件: start / delta / tool_call / done / error)
 [Go 多模型网关中间件 (Gin + pgx/v5)]
@@ -80,6 +81,8 @@
 4. **默认不开通**：新注册账号 `is_active = false`，管理员开通后才能使用。
 5. **聊天内容私有**：管理员只能看用量流水，不能通过客户端读取成员的聊天内容。
 6. **不信任客户端输入**：网关连接会绕过 RLS，因此附件路径、会话归属、工具调用 ID 都在服务端逐一校验。
+7. **聊天内容与附件加密**：会话标题/系统提示、消息正文/附件/工具调用和结果使用 AES-GCM 密文；数据库明文字段清空，附件由网关加密后写入 Storage。
+8. **上游错误脱敏**：贡献 Key 只保存固定的错误类别和 HTTP 状态，原始厂商报文既不持久化也不返回给客户端。
 
 ---
 
@@ -91,23 +94,28 @@
 
 | 表 | 说明 |
 | :--- | :--- |
-| `profiles` | 成员档案与配额。`tokens_used_month` 只对 `billing_month` 有效，跨月由网关惰性重置 |
-| `model_pricing` | 模型、能力、上下文窗口与定价。`upstream_model` 可把展示名映射到厂商真实模型名 |
-| `provider_keys` | 加密的 Key 池。`id` 由网关生成并参与加密，密文挪到别的行会解密失败 |
-| `conversations` | 会话 |
-| `messages` | 统一消息结构。按 `seq` 排序；`status` 区分完整 / 已停止 / 中断；`tool_results` 保存工具结果 |
-| `chat_requests` | 每次生成一行，同时充当幂等键、会话互斥锁和配额预占 |
+| `profiles` | 成员档案、配额与 RMB 余额。`tokens_used_month` 只对 `billing_month` 有效，跨月由网关惰性重置 |
+| `model_pricing` | 模型、能力、上下文窗口与人民币定价。四项 CNY 价格必须显式填写才能调用；旧 USD 字段只保留历史账单 |
+| `provider_keys` | 加密的平台 Key / 贡献者 Key。贡献者可指定 `owner_id`、允许模型、月 Token 上限和分成比例 |
+| `conversations` | 加密会话；`title_encrypted` / `system_prompt_encrypted` 保存密文，旧明文字段清空 |
+| `messages` | 加密的统一消息结构。按 `seq` 排序；正文、附件、工具调用和结果均有独立密文字段 |
+| `chat_requests` | 每次生成一行，同时充当幂等键、会话互斥锁、Token 与 RMB 预占 |
+| `payment_orders` | 总管理员手动创建的微信 RMB mock 订单，不接真实支付或回调 |
+| `wallet_transactions` | 充值、用量扣款和人工调整台账，请求/订单唯一索引防止重复入账 |
+| `revenue_shares` | 按账月保存贡献 Key 的待结算 / 已结算分成快照 |
 | `app_settings` | 全局设置，目前只有公开注册开关 |
 | `invitations` | 邀请记录：预设角色与额度，接受后自动开通 |
 | `api_keys` | 成员的 API Key，只存 SHA-256 与末 4 位；可限制模型、月 Token、每分钟请求数和有效期 |
 | `audit_logs` | 管理员操作日志，不含密钥 |
-| `usage_logs` | 计费流水。`request_id` 唯一，不会重复记账；成员、Key 或会话删除后账目仍保留 |
+| `usage_logs` | 计费流水。`request_id` 唯一，不会重复记账；成员、Key 或会话删除后账目仍保留，新请求记录 RMB 分 |
 
 **计费口径**
 - 四类 Token 互不重叠：`input_tokens` 不含缓存命中和缓存写入。
 - 计费 Token = ⌈四类之和 × `credit_multiplier`⌉，从 `monthly_token_limit` 中扣除。
-- 成本 = ⌈Σ(各类 Token × 单价) / 1,000,000⌉ 微美元。
-- 账期按 UTC 自然月划分。
+- 新请求成本 = ⌈Σ(各类 Token × CNY单价) / 1,000,000⌉ 人民币分；单价单位是“分 / 1M Token”。
+- 四项价格必须由管理员显式提供，NULL 或未完成配置的模型不能调用；不根据 USD 价格猜测或默认换算。
+- 旧 `cost_micro_usd` 只用于历史账单，新请求写入 `charge_cny_fen`，分成按快照的 `revenue_share_bp` 计算；历史费用不按汇率回填 CNY。
+- 账期按 UTC 自然月划分；进行中的请求预占 RMB，结算时超出可用余额会拒绝，不产生负余额。
 
 ### 2.2 行级安全（`*_rls.sql`）
 
@@ -116,13 +124,14 @@
 | `profiles` | 读自己（admin 读全部）；只能改自己的 `display_name` |
 | `model_pricing` | 已开通成员读启用的模型 |
 | `provider_keys`、`app_settings`、`invitations`、`api_keys`、`audit_logs` | 无，只由网关访问 |
-| `conversations` | 本人增删改查；未开通者不能新建 |
-| `messages` / `chat_requests` | 本人只读 |
-| `usage_logs` | 本人只读（admin 读全部） |
+| `conversations`、`messages` | 已向 `anon` / `authenticated` 收回直接表权限；只能经网关按本人归属访问 |
+| `chat_requests` | 保留既有本人只读 RLS；Flutter 通过网关的 running 状态接口使用 |
+| `usage_logs` | 本人只读（admin 读全部）；迁移不删除历史账单 |
+| `payment_orders`、`wallet_transactions`、`revenue_shares` | 无客户端直接权限，只由网关访问 |
 
 ### 2.3 附件存储（`*_storage.sql`）
 
-私有桶 `chat-attachments`，单文件上限 20MB，只接受 PNG / JPEG / WebP / PDF（三家厂商的交集）。路径为 `{user_id}/{conversation_id}/{filename}`，两级都会校验归属。
+私有桶 `chat-attachments`，单文件上限 20MB，只接受 PNG / JPEG / WebP / PDF（三家厂商的交集）。路径为 `{user_id}/{conversation_id}/{filename}`，两级都会校验归属。客户端不直接操作 Storage；网关使用 service role，并以附件路径为 AAD 加密写入，读取时解密并校验真实文件类型。
 
 ### 2.4 执行迁移
 
@@ -133,6 +142,9 @@ psql "$DATABASE_URL" -f supabase/seed.sql   # 示例模型，价格请自行核�
 ```
 
 也可以在 SQL Editor 中按文件名顺序依次执行。
+
+> **迁移前请先备份并确认清理范围**：`20261226000000_wallet_contributors_secure_content.sql` 会清除历史 `conversations` / `messages`、聊天附件及工具内容，并清空历史 `provider_keys.last_error`；账号、贡献 Key、成员 API Key、`chat_requests` 和 `usage_logs` 账单保留，账单中的会话/消息外键会置空。该迁移只应按 Supabase 迁移流程执行一次，不要在生产库上重复执行或重复 seed。
+
 **注册控制**由 `handle_new_user()` 触发器执行：开关关闭时，只有受邀邮箱能创建账号，直接调用 Supabase 注册接口也会被拒绝。因此 Supabase 自带的“Allow new users to sign up”需保持开启，否则后台的开关打开后也无法注册。
 
 **邮件**：把 Site URL 设为官网地址，并把 `https://你的域名/**` 加入 Redirect URLs。Supabase 自带的邮件服务限额很低，正式使用请配置自己的 SMTP。没有 SMTP 时，可以在后台生成邀请链接自行转发。
@@ -152,6 +164,8 @@ ai-gateway/
 │   ├── middleware/auth.go        # Supabase JWT 验签中间件
 │   ├── db/store.go               # 成员、模型、Key、用量查询
 │   ├── db/chat.go                # 生成的开始 / 结束事务、历史整理、计费
+│   ├── db/secure.go              # 加密会话、消息与附件元数据
+│   ├── db/wallet.go              # RMB 钱包、贡献 Key、分成与 mock 订单
 │   ├── keypool/pool.go           # 多 Key 池缓存、轮询/权重选择、429 自动冷却
 │   ├── llm/
 │   │   ├── provider.go           # 统一类型与 LLMProvider 接口定义
@@ -180,7 +194,7 @@ ai-gateway/
 
 完整说明见 [`ai-gateway/.env.example`](ai-gateway/.env.example)。必填：`KEY_ENCRYPTION_MASTER_KEY`、`SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、`DATABASE_URL`。
 
-- 主密钥用 `openssl rand -base64 32` 生成并妥善备份，丢失后所有已录入的 Key 都无法解密。
+- 主密钥用 `openssl rand -base64 32` 生成并妥善备份，同时用于厂商 Key、会话内容和附件加密；丢失或更换后，已加密的数据将无法解密。
 - `DATABASE_URL` 使用 Session pooler：Supabase 直连地址默认只有 IPv6。
 
 ### 3.3 统一协议抽象层（`internal/llm/provider.go`）
@@ -196,14 +210,15 @@ type LLMProvider interface {
 }
 ```
 
-- 失败只通过返回值 `*UpstreamError` 表达，带有错误类别（`auth` / `quota` / `rate_limit` / `server` / `request`），由此决定冷却与重试。
+- 失败只通过返回值 `*UpstreamError` 表达，带有错误类别（`auth` / `quota` / `rate_limit` / `server` / `request`）和 HTTP 状态，由此决定冷却与重试；原始厂商报文只留在进程内用于分类，`Error()` 和对外响应均不包含它。
 - `usage` 事件只在服务端内部使用，结果随 `done` 下发。
 - 流在厂商规定的结束标志之前断开，一律视为失败，不会当成正常完成。
 
 ### 3.4 多 Key 池与故障转移逻辑（`internal/keypool/pool.go`）
 
 1. **启动加载与热刷新**：启动时从 `provider_keys` 读取 `status = 'active'` 的 Key，用 `KEY_ENCRYPTION_MASTER_KEY` 解密到内存；每 60 秒或管理员调用刷新接口时重新同步。
-2. **选 Key 策略（`Pick(provider, excludeIDs)`）**：
+2. **选 Key 策略（`Pick(provider, model, excludeIDs)`）**：
+   - 平台 Key 服务对应厂商全部模型；贡献者 Key 只服务显式允许的模型，并接受数据库侧二次白名单校验。
    - 过滤掉 `cooldown_until > now()` 或已在 `excludeIDs` 中的 Key。
    - 按 `priority` 升序分组，在最高可用优先级内按 `weight` 做加权轮询。
 3. **冷却**
@@ -235,7 +250,7 @@ type LLMProvider interface {
 | **流式事件格式** | Anthropic（`message_start` / `content_block_delta` / `message_delta`）、OpenAI、Gemini 各自解析，统一输出 `StreamEvent{Type: EventTextDelta / EventToolCall / EventUsage}`。 |
 | **参数与能力过滤** | 新附件不受支持时返回 `400`；历史中不受支持的附件降级为文字说明；模型不支持工具时忽略工具声明。 |
 | **跨模型切换历史** | 数据库 `messages` 始终存统一内部结构；会话中从 Claude 切到 GPT 再切到 Gemini 时，由当前目标 Adapter 重新渲染为目标厂商格式。工具调用 ID 由网关统一生成；Gemini 的 `thoughtSignature` 存于 `tool_calls[].provider_meta`，只回传给 Google。 |
-| **Token 计费对齐** | OpenAI / Gemini 的输入数包含缓存命中，需先扣除；Gemini 的思考 Token 计入输出。统一提取 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`，按 `model_pricing` 计算 `cost_micro_usd` 落库 `usage_logs`。 |
+| **Token 计费对齐** | OpenAI / Gemini 的输入数包含缓存命中，需先扣除；Gemini 的思考 Token 计入输出。统一提取 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`，按显式配置的 CNY 价格计算 `charge_cny_fen` 落库 `usage_logs`。 |
 
 ---
 
@@ -248,10 +263,21 @@ type LLMProvider interface {
 | `POST` | `/v1/chat/completions`、`/v1/responses` | API Key | OpenAI 兼容接口，见 3.8 |
 | `POST` | `/v1/chat/stream` | Bearer JWT | 发送消息（可指定 `model`、附件、`tool_results`）并接收统一 SSE 流 |
 | `POST` | `/v1/chat/requests/:id/cancel` | Bearer JWT | 停止生成，已生成部分会保存并计费 |
-| `GET` | `/v1/me` | Bearer JWT | 本人档案 |
+| `GET` | `/v1/me` | Bearer JWT | 本人档案；未开通用户也可读取，其他接口仍要求已开通 |
 | `GET` / `POST` / `PUT` / `DELETE` | `/v1/me/api-keys[/:id]` | Bearer JWT | 管理本人的 API Key，完整 Key 只在创建时返回一次 |
 | `GET` | `/v1/me/usage` | Bearer JWT | 获取本人当月总消耗及按模型分布 |
+| `GET` | `/v1/me/wallet` | Bearer JWT | RMB 可用/已结算余额、预占与钱包流水 |
+| `GET` | `/v1/me/contributions` | Bearer JWT | 本人贡献 Key、月用量和分成汇总 |
+| `GET` / `POST` | `/v1/conversations` | Bearer JWT | 列出或创建加密会话（创建时模型必须已配置价格） |
+| `GET` | `/v1/conversations/:id/messages` | Bearer JWT | 读取本人会话的解密消息 |
+| `GET` | `/v1/conversations/:id/running` | Bearer JWT | 查询本人会话是否仍在生成 |
+| `PATCH` / `DELETE` | `/v1/conversations/:id` | Bearer JWT | 更新标题/模型/系统提示或删除会话及附件 |
+| `POST` | `/v1/conversations/:id/attachments` | Bearer JWT | 上传并加密附件，仅接受图片/PDF |
 | `GET` | `/v1/admin/usage?month=YYYY-MM` | Bearer JWT (`admin`) | 按成员、模型、Provider 汇总全队用量与成本 |
+| `GET` | `/v1/admin/contributions`、`/v1/admin/revenue` | Bearer JWT (`admin`) | 查看全部贡献 Key 和按月分成汇总 |
+| `POST` | `/v1/admin/revenue/settle` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 将已结束账月的 pending 分成标记为已结算，不伪造转账 |
+| `GET` / `POST` | `/v1/admin/payments` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 查看或新建微信 RMB mock 订单 |
+| `POST` | `/v1/admin/payments/:id/complete`、`/cancel` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 手动完成幂等入账或取消 mock 订单 |
 | `POST` | `/v1/admin/keys` | Bearer JWT (`admin`) | 新增/加密写入某厂商 API Key 并刷新内存 Key 池 |
 | `GET` | `/v1/admin/keys` | Bearer JWT (`admin`) | Key 列表与冷却状态，不含密钥 |
 | `PATCH` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 启用/禁用 Key、调整权重或代理地址；设为 `active` 会清除冷却 |
@@ -312,7 +338,7 @@ event: tool_call
 data: {"id":"call_abc123","name":"read_local_file","arguments":{"path":"config.yaml"}}
 
 event: done
-data: {"message_id":"uuid","model":"claude-sonnet-4-5","stop_reason":"end_turn","input_tokens":1240,"output_tokens":380,"charged_tokens":1620,"cost_micro_usd":9420,"is_estimated":false,"rolled_back":false}
+data: {"message_id":"uuid","model":"claude-sonnet-4-5","stop_reason":"end_turn","input_tokens":1240,"output_tokens":380,"charged_tokens":1620,"cost_cny_fen":9420,"is_estimated":false,"rolled_back":false}
 
 event: error
 data: {"code":"upstream_error","message":"模型服务异常，请稍后重试","retryable":true,"rolled_back":false}
@@ -356,10 +382,11 @@ lib/
 │   ├── conversation.dart         # 会话 (含当前选中的 model)
 │   ├── chat_message.dart         # 统一消息模型
 │   ├── usage_summary.dart        # 个人/全队用量统计
+│   ├── wallet.dart               # RMB 钱包、贡献与 mock 订单模型
 │   └── admin.dart                # 成员与 Key 池
 ├── services/
-│   ├── supabase_service.dart     # 登录、会话 CRUD、Storage 上传
-│   ├── gateway_service.dart      # 网关接口
+│   ├── supabase_service.dart     # 仅登录与 Token 刷新
+│   ├── gateway_service.dart      # 会话、消息、附件、钱包及管理网关接口
 │   ├── sse.dart                  # 统一 SSE 解析
 │   └── local_tool_executor.dart  # (可选) 白名单目录内的本地文件读写执行器
 ├── providers/
@@ -370,6 +397,7 @@ lib/
     ├── login_screen.dart
     ├── chat_screen.dart          # 顶部统一模型选择器 + 侧边栏会话 + 消息流
     ├── usage_screen.dart         # 个人 Token 分布 & 管理员看板
+    ├── wallet_screen.dart        # 钱包、贡献、分成与总管理员 mock 充值
     ├── members_screen.dart       # (仅 admin 可见) 开通成员、调整额度与角色
     └── admin_keys_screen.dart    # (仅 admin 可见) 管理多家 Key 池与冷却状态
 ```
@@ -378,13 +406,13 @@ lib/
 
 1. **启动拉取**：登录成功后调用 `GET /v1/models`，按 `provider` 分组或按 `sort_order` 平铺展示。
 2. **能力联动**：选中某个模型后，根据 `supports_image` / `supports_pdf` 动态启用或禁用输入框的附件按钮。
-3. **无感切换**：用户在会话中切换模型时，仅更新当前 `conversations.model`（下一次发消息自动带上新 `model`），聊天界面、历史记录、流式渲染逻辑完全不需要改动。
+3. **无感切换**：用户在会话中切换模型时，通过网关 `PATCH /v1/conversations/:id` 更新当前会话的 `model`（下一次发消息自动带上新 `model`），聊天界面、历史记录、流式渲染逻辑完全不需要改动。
 
 ### 4.3 Flutter 统一 SSE 流解析（含 `tool_call`）
 
 实现见 [`sse.dart`](app/lib/services/sse.dart)。使用 `package:http`：它在 Web 端基于 fetch，能够流式读取响应。
 
-流在 `done` / `error` 之前断开时，客户端轮询 `chat_requests`，等服务端生成结束后重新加载消息，不会重发请求。
+流在 `done` / `error` 之前断开时，客户端轮询网关 `/v1/conversations/:id/running`，等服务端生成结束后重新加载消息，不会重发请求或直连 `chat_requests`。
 
 ### 4.4 本地文件操作安全边界（桌面端推荐）
 * **工作区白名单**：用户必须先通过系统目录选择器授权一个文件夹，读写前先解析符号链接得到真实路径，再用 `p.isWithin` 按路径段判断。只比较字符串前缀不够：`/work-evil` 会匹配 `/work`，符号链接也能逃逸。
@@ -411,7 +439,9 @@ curl http://127.0.0.1:8080/health
 
 ### 5.2 验收检查清单
 
-- [ ] **Supabase**：11 张表（含 `model_pricing` 和 `provider_keys`）建好、RLS 已开启、普通用户无法直接查询 `provider_keys`。
+- [ ] **Supabase**：按迁移创建全部表、RLS 已开启、普通用户无法直接查询 `provider_keys`、聊天表和 Storage。
+- [ ] **加密会话与附件**：检查数据库明文字段为空、附件密文可通过网关还原，且客户端直接读写聊天表/Storage 被拒绝。
+- [ ] **钱包与贡献分成**：确认未配置 CNY 价格的模型无法调用、请求预占和结算不产生负余额，贡献 Key 只保存错误类别和 HTTP 状态。
 - [ ] **多 Key 加密与轮询**：为至少一家 Provider 录入 2 个 Key，模拟其中一个返回 `429`，确认首包前能自动冷却并切到备用 Key。
 - [ ] **跨模型切换**：同一会话先用 Claude 提问，再切换到 GPT / Gemini 继续追问，上下文连贯且前端无任何异常。
 - [ ] **多模态与能力拦截**：上传图片/PDF 测试各模型表现；不支持的附件类型能给出清晰提示。

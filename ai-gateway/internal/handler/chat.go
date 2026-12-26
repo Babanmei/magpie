@@ -223,6 +223,10 @@ func beginError(c *gin.Context, err error) {
 		{db.ErrDuplicateRequest, 409, "duplicate_request"},
 		{db.ErrToolMismatch, 409, "tool_results_mismatch"},
 		{db.ErrTooManyToolRounds, 400, "too_many_tool_rounds"},
+		{db.ErrPricingRequired, 400, "price_required"},
+		{db.ErrInsufficientBalance, 402, "insufficient_balance"},
+		{db.ErrProviderKeyQuotaExceeded, 429, "key_quota_exceeded"},
+		{db.ErrProviderKeyUnavailable, 503, "no_available_key"},
 	} {
 		if errors.Is(err, m.err) {
 			fail(c, m.status, m.code, m.err.Error())
@@ -255,7 +259,7 @@ func (g *generation) run(ctx context.Context) {
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
-				slog.Error("生成过程 panic", "request_id", g.p.RequestID, "panic", p)
+				slog.Error("生成过程 panic", "request_id", g.p.RequestID)
 				err = errors.New("panic")
 			}
 		}()
@@ -275,7 +279,7 @@ func (g *generation) stream(ctx context.Context) error {
 	tried := map[string]bool{}
 	var last error
 	for range maxAttempts {
-		key, err := g.s.pool.Pick(model.Provider, tried)
+		key, err := g.s.pool.Pick(model.Provider, model.Model, tried)
 		if err != nil {
 			if last != nil {
 				return last // 已试过的真实错误比"没有 Key"更有信息量
@@ -283,6 +287,14 @@ func (g *generation) stream(ctx context.Context) error {
 			return err
 		}
 		g.key, g.usage = key, llm.Usage{}
+		reserveTokens := max(1, model.Charge(int64(g.estimatedInput+model.MaxOutputTokens)))
+		if err := g.s.store.ReserveProviderKey(ctx, g.p.RequestID, key.ID, reserveTokens); err != nil {
+			if errors.Is(err, db.ErrProviderKeyQuotaExceeded) || errors.Is(err, db.ErrProviderKeyUnavailable) {
+				tried[key.ID], last = true, err
+				continue
+			}
+			return err
+		}
 		err = provider.StreamChat(ctx, key, req, g.onEvent)
 		if err == nil || ctx.Err() != nil {
 			return err
@@ -291,7 +303,7 @@ func (g *generation) stream(ctx context.Context) error {
 		if !errors.As(err, &ue) {
 			return err
 		}
-		slog.Warn("上游失败", "request_id", g.p.RequestID, "provider", key.Provider, "key", key.Label, "err", ue)
+		slog.Warn("上游失败", "request_id", g.p.RequestID, "provider", key.Provider, "key", key.Label, "kind", ue.Kind, "status", ue.Status)
 		g.s.pool.ReportFailure(key.ID, ue)
 		// 只要已经向客户端发过文本或工具调用，就不能重试，否则内容会重复
 		if g.hasOutput() || !ue.Retryable() {
@@ -358,7 +370,15 @@ func (g *generation) finish(ctx context.Context, err error) {
 	p.Key, p.Status, p.ErrorCode, p.Text, p.ToolCalls, p.Usage, p.Estimated = g.key, status, code, g.text.String(), calls, usage, estimated
 	res, ferr := g.persist(p)
 	if ferr != nil {
-		// 记录全部计费字段，便于人工补账
+		if errors.Is(ferr, db.ErrInsufficientBalance) || errors.Is(ferr, db.ErrPricingRequired) {
+			code := "insufficient_balance"
+			if errors.Is(ferr, db.ErrPricingRequired) {
+				code = "price_required"
+			}
+			g.send("error", gin.H{"code": code, "message": ferr.Error(), "retryable": false, "rolled_back": true})
+			return
+		}
+		// 只记录元数据，不把用户问题或模型输出写入日志。
 		slog.Error("记账失败，需要人工补录", "request_id", p.RequestID, "user_id", p.UserID, "model", p.Model.Model, "key", p.Key.Label,
 			"usage", fmt.Sprintf("%+v", p.Usage), "err", ferr)
 		g.send("error", gin.H{"code": "persist_failed", "message": "回复未能保存，请稍后重试", "retryable": false, "rolled_back": false})
@@ -372,7 +392,7 @@ func (g *generation) finish(ctx context.Context, err error) {
 	g.send("done", gin.H{"message_id": res.MessageID, "model": p.Model.Model, "stop_reason": g.stop,
 		"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens,
 		"cache_read_tokens": usage.CacheReadTokens, "cache_creation_tokens": usage.CacheCreationTokens,
-		"charged_tokens": res.Charged, "cost_micro_usd": res.Cost, "is_estimated": estimated,
+		"charged_tokens": res.Charged, "cost_cny_fen": res.Cost, "is_estimated": estimated,
 		"rolled_back": status == "cancelled" && !g.hasOutput()})
 }
 
@@ -385,7 +405,7 @@ func (g *generation) persist(p db.FinishParams) (res db.FinishResult, err error)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		res, err = g.s.store.FinishChat(ctx, p)
 		cancel()
-		if err == nil {
+		if err == nil || errors.Is(err, db.ErrInsufficientBalance) || errors.Is(err, db.ErrPricingRequired) {
 			return
 		}
 	}
@@ -394,6 +414,18 @@ func (g *generation) persist(p db.FinishParams) (res db.FinishResult, err error)
 
 // describe 把内部错误翻译成可以给用户看的说明。
 func describe(ctx context.Context, err error) (code, msg string, retryable bool) {
+	if errors.Is(err, db.ErrProviderKeyQuotaExceeded) {
+		return "key_quota_exceeded", "贡献 Key 的本月 Token 额度已用完", false
+	}
+	if errors.Is(err, db.ErrProviderKeyUnavailable) {
+		return "no_available_key", "该模型暂无可用的贡献 Key", false
+	}
+	if errors.Is(err, db.ErrInsufficientBalance) {
+		return "insufficient_balance", db.ErrInsufficientBalance.Error(), false
+	}
+	if errors.Is(err, db.ErrPricingRequired) {
+		return "price_required", db.ErrPricingRequired.Error(), false
+	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "generation_timeout", "生成超时，已保存部分内容", true
 	}
@@ -410,8 +442,8 @@ func describe(ctx context.Context, err error) (code, msg string, retryable bool)
 	if errors.As(err, &ue) {
 		switch ue.Kind {
 		case llm.ErrRequest:
-			m := []rune(ue.Message)
-			return "upstream_rejected", "模型服务拒绝了请求：" + string(m[:min(len(m), 300)]), false
+			// 不回传上游报文：它可能包含请求内容、Key 或其他私密信息。
+			return "upstream_rejected", "模型服务拒绝了请求，请检查请求后重试", false
 		case llm.ErrRateLimit:
 			return "upstream_busy", "模型服务限流，请稍后重试", true
 		case llm.ErrAuth, llm.ErrQuota:
