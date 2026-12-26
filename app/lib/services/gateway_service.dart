@@ -120,7 +120,8 @@ class GatewayService {
     req.bodyBytes = bytes;
     final text = await (await _sendRequest(req)).stream.bytesToString();
     final j = jsonDecode(text) as Map<String, dynamic>;
-    return Attachment.fromJson(((j['attachment'] as Map).cast<String, dynamic>));
+    final attachment = (j['attachment'] as Map).cast<String, dynamic>();
+    return Attachment.fromJson(attachment);
   }
 
   // ---- 人民币钱包与贡献 Key ----

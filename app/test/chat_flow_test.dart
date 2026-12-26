@@ -19,16 +19,13 @@ class FakeDb implements SupabaseService {
   List<Conversation> convs = [];
   List<ChatMessage> saved = [];
 
-  @override
   Future<List<Conversation>> conversations() async => convs;
-  @override
   Future<Conversation> createConversation(String model) async {
     final c = Conversation(id: 'c1', title: '新对话', model: model);
     convs = [c];
     return c;
   }
 
-  @override
   Future<List<ChatMessage>> messages(String id) async => saved;
   @override
   dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);

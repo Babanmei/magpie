@@ -136,7 +136,7 @@ class _AdminContributionsScreenState extends ConsumerState<AdminContributionsScr
               ListTile(
                 title: Text('${r.email}  ${r.month}'),
                 subtitle: Text('待结算 ${cny(r.pending)}，已结算 ${cny(r.paid)}'),
-                trailing: widget.isOwner && r.pending > 0 && r.month < DateTime.now().toUtc().toIso8601String().substring(0, 7)
+                trailing: widget.isOwner && r.pending > 0 && r.month.compareTo(DateTime.now().toUtc().toIso8601String().substring(0, 7)) < 0
                     ? TextButton(onPressed: _busy == null ? () => _settle(r) : null, child: Text(_busy == r.ownerId + r.month ? '结算中…' : '记录已结算'))
                     : null,
               ),
