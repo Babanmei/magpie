@@ -147,7 +147,7 @@ const (
 	ErrRequest   ErrKind = "request"    // 请求本身有问题，换 Key 也没用
 )
 
-// UpstreamError 的 Message 来自厂商，只写日志与数据库，不直接下发给普通用户。
+// UpstreamError 的 Message 来自厂商，仅用于内部分类；不能用于持久化或客户端响应。
 type UpstreamError struct {
 	Kind       ErrKind
 	Status     int
@@ -156,7 +156,8 @@ type UpstreamError struct {
 }
 
 func (e *UpstreamError) Error() string {
-	return fmt.Sprintf("%s (HTTP %d): %s", e.Kind, e.Status, e.Message)
+	// 上游报文可能包含请求内容、Key 或其他私密信息，任何错误字符串都不得携带。
+	return fmt.Sprintf("%s (HTTP %d)", e.Kind, e.Status)
 }
 
 // Retryable 表示换一个 Key 可能成功。

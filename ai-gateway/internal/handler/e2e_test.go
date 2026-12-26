@@ -77,14 +77,24 @@ func setup(t *testing.T) *env {
 			t.Fatalf("%s: %v", f, err)
 		}
 	}
+	// 任意且明显不同的测试-only 价格，不复制 seed 的 USD 值，也不是生产报价或汇率。
+	if _, err := conn.Exec(ctx, `update public.model_pricing set
+		input_cny_fen_per_1m = case model when 'claude-sonnet-4-5' then 1000000 when 'gpt-4.1' then 2000000 else 500000 end,
+		output_cny_fen_per_1m = case model when 'claude-sonnet-4-5' then 2000000 when 'gpt-4.1' then 4000000 else 1000000 end,
+		cache_read_cny_fen_per_1m = case model when 'claude-sonnet-4-5' then 100000 when 'gpt-4.1' then 200000 else 50000 end,
+		cache_write_cny_fen_per_1m = case model when 'claude-sonnet-4-5' then 2000000 else 0 end,
+		pricing_configured = true`); err != nil {
+		t.Fatal(err)
+	}
 
+	master := bytes.Repeat([]byte{9}, 32)
 	e := &env{t: t, conn: conn, script: map[string]func(http.ResponseWriter, string){}}
 	e.upstream = httptest.NewServer(http.HandlerFunc(e.serveUpstream))
-	store, err := db.Open(ctx, u.String())
+	store, err := db.Open(ctx, u.String(), master)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{MasterKey: bytes.Repeat([]byte{9}, 32), SupabaseURL: e.upstream.URL, ServiceRoleKey: "svc", JWTSecret: "s",
+	cfg := config.Config{MasterKey: master, SupabaseURL: e.upstream.URL, ServiceRoleKey: "svc", JWTSecret: "s",
 		MaxHistoryMessages: 20, KeyCooldown: time.Minute, GenerationTimeout: 20 * time.Second, MaxConcurrentPerUser: 3, MaxAPIConcurrentPerUser: 3, AllowInsecureURLs: true}
 	pool := keypool.New(store, cfg.MasterKey, cfg.KeyCooldown)
 	e.srv = New(cfg, store, pool)
@@ -123,13 +133,16 @@ func (e *env) scalar(sql string, args ...any) (n int64) {
 func (e *env) newUser(email string) string {
 	id := uuid.NewString()
 	e.exec(`insert into auth.users (id, email) values ($1, $2)`, id, email)
+	e.exec(`update public.profiles set balance_cny_fen = 1000000000 where id = $1`, id)
 	return id
 }
 
 func (e *env) newConv(user string) string {
-	id := uuid.NewString()
-	e.exec(`insert into conversations (id, user_id, model) values ($1, $2, 'claude-sonnet-4-5')`, id, user)
-	return id
+	c, err := e.srv.store.CreateConversation(context.Background(), user, "claude-sonnet-4-5")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c.ID
 }
 
 func (e *env) serveUpstream(w http.ResponseWriter, r *http.Request) {
@@ -294,13 +307,13 @@ func TestFailoverAndBilling(t *testing.T) {
 	conv := e.newConv(e.user)
 	r := e.chat(e.user, conv, "claude-sonnet-4-5", text("你好"))
 	e.want(r.text == "Claude 回复" && r.last["stop_reason"] == "end_turn", "%+v", r)
-	// 100×3 + 50×15 = 1050 微美元
-	e.want(r.last["cost_micro_usd"] == 1050.0 && r.last["charged_tokens"] == 150.0, "计费错误 %+v", r.last)
+	// 测试-only 价格下，100 输入 + 50 输出对应 200 CNY 分（不是生产报价）
+	e.want(r.last["cost_cny_fen"] == 200.0 && r.last["charged_tokens"] == 150.0, "计费错误 %+v", r.last)
 	e.want(e.scalar(`select tokens_used_month from profiles where id=$1`, e.user) == 150, "配额未累加")
 	e.want(e.scalar(`select count(*) from usage_logs where provider_key_label='backup' and message_id is not null`) == 1, "流水缺失")
-	e.want(e.scalar(`select count(*) from conversations where title='你好'`) == 1, "标题未生成")
+	e.want(e.scalar(`select count(*) from conversations where title_encrypted != ''`) == 1, "标题未生成")
 	e.srv.pool.Wait()
-	e.want(e.scalar(`select count(*) from provider_keys where id=$1 and cooldown_until > now() and last_error like '%slow down%'`, bad) == 1, "冷却未回写")
+	e.want(e.scalar(`select count(*) from provider_keys where id=$1 and cooldown_until > now() and last_error like '%HTTP 429%'`, bad) == 1, "冷却未回写")
 
 	// 冷却中的 Key 不再被请求
 	e.on("k-bad", func(http.ResponseWriter, string) { t.Error("冷却中的 Key 被使用") })
@@ -316,7 +329,7 @@ func TestFailoverAndBilling(t *testing.T) {
 	e.want(st == 200, "%d", st)
 	for _, d := range []string{"by_user", "by_model", "by_provider", "by_key"} {
 		row := u[d].([]any)[0].(obj)
-		e.want(row["charged_tokens"] == 300.0 && row["cost_micro_usd"] == 2100.0, "%s: %v", d, row)
+		e.want(row["charged_tokens"] == 300.0 && row["cost_cny_fen"] == 400.0, "%s: %v", d, row)
 	}
 	st, _ = e.call(e.user, "GET", "/v1/admin/usage", nil)
 	e.want(st == 403, "普通用户不应访问管理接口")
@@ -337,7 +350,7 @@ func TestMidStreamFailure(t *testing.T) {
 	conv := e.newConv(e.user)
 	r := e.chat(e.user, conv, "claude-sonnet-4-5", text("hi"))
 	e.want(r.text == "半截内容" && r.last["code"] == "upstream_error" && r.last["rolled_back"] == false, "%+v", r)
-	e.want(e.scalar(`select count(*) from messages where role='assistant' and status='interrupted' and content_text='半截内容'`) == 1, "部分内容未保存")
+	e.want(e.scalar(`select count(*) from messages where role='assistant' and status='interrupted' and content_encrypted != ''`) == 1, "部分内容未保存")
 	e.want(e.scalar(`select input_tokens*1000+output_tokens from usage_logs where is_estimated`) == 100004, "应按已知输入 + 估算输出入账")
 
 	// 首包前全部失败：撤回输入、不计费、不留锁
@@ -458,13 +471,16 @@ func TestQuotaIsolationConcurrency(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	unblock()
 	e.srv.runs.wg.Wait()
-	e.want(e.scalar(`select count(*) from messages where status='completed' and content_text='慢完'`) == 1, "断线后未完整保存")
+	e.want(e.scalar(`select count(*) from messages where role='assistant' and status='completed' and content_encrypted != ''`) == 1, "断线后未完整保存")
 	e.want(e.scalar(`select tokens_used_month from profiles where id=$1`, e.user) == 109, "断线后未记账")
 
 	// 停用后立即失效
 	e.exec(`update profiles set is_active=false where id=$1`, e.user)
 	st, out := e.call(e.user, "GET", "/v1/models", nil)
 	e.want(st == 403 && out["code"] == "account_inactive", "%d %v", st, out)
+	// 本人档案接口保留给未开通用户，其余接口仍立即失效。
+	st, out = e.call(e.user, "GET", "/v1/me", nil)
+	e.want(st == 200 && out["is_active"] == false, "未开通用户无法读取本人档案: %d %v", st, out)
 }
 
 func TestCancel(t *testing.T) {
@@ -502,6 +518,22 @@ func TestCancel(t *testing.T) {
 	e.want(e.scalar(`select count(*) from usage_logs where request_id=$1 and conversation_id is null`, rid) == 1, "删除会话导致漏账")
 }
 
+func TestManualKeyActivationClearsCooldown(t *testing.T) {
+	e := setup(t)
+	id := e.addKey("anthropic", "a", "k1", 1)
+	e.on("k1", func(w http.ResponseWriter, _ string) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"private upstream body"}}`)
+	})
+	r := e.chat(e.user, e.newConv(e.user), claude, text("x"))
+	e.want(r.last["code"] == "upstream_busy", "应触发上游限流: %+v", r)
+	e.srv.pool.Wait()
+	st, out := e.call(e.admin, "PATCH", "/v1/admin/keys/"+id, obj{"status": "active"})
+	e.want(st == 200, "手动恢复 Key: %d %v", st, out)
+	key, err := e.srv.pool.Pick("anthropic", claude, nil)
+	e.want(err == nil && key.ID == id, "显式 active 应清除冷却: %v %+v", err, key)
+}
+
 func TestAdminManagement(t *testing.T) {
 	e := setup(t)
 	id := e.addKey("openai", "o", "sk-1234567890abcd", 1)
@@ -528,7 +560,13 @@ func TestAdminManagement(t *testing.T) {
 func TestRLS(t *testing.T) {
 	e := setup(t)
 	mine, other := e.newConv(e.user), e.newConv(e.admin)
-	e.exec(`insert into messages (conversation_id, user_id, role, content_text) values ($1,$2,'user','隐私')`, mine, e.user)
+	// 新表 revoked 后不允许客户端直接操作聊天表；通过网关验证私密性。
+	if st, _ := e.call(e.admin, "GET", "/v1/conversations/"+mine+"/messages", nil); st != 404 {
+		t.Errorf("管理员不应通过成员会话消息接口读取私密内容: %d", st)
+	}
+	if st, out := e.call(e.user, "GET", "/v1/conversations/"+mine+"/messages", nil); st != 200 || out["messages"] == nil {
+		t.Errorf("本人会话消息接口不可用: %d %v", st, out)
+	}
 	idle := e.newUser("stranger@x.com")
 	as := func(user, sql string, args ...any) (int64, error) {
 		tx, _ := e.conn.Begin(context.Background())
@@ -548,18 +586,17 @@ func TestRLS(t *testing.T) {
 		{"不能自我开通", idle, `update profiles set is_active = true`, -1},
 		{"可以改昵称且只影响自己", e.user, `update profiles set display_name = 'x'`, 1},
 		{"不能伪造流水", e.user, `insert into usage_logs (request_id,user_email,provider,model) values (gen_random_uuid(),'','','')`, -1},
-		{"不能伪造消息", e.user, `insert into messages (conversation_id,user_id,role) values ('` + mine + `','` + e.user + `','assistant')`, -1},
-		{"只见自己的会话", e.user, `select * from conversations`, 1},
-		{"不能改他人会话", e.user, `update conversations set title='x' where id='` + other + `'`, 0},
-		{"管理员看不到成员聊天内容", e.admin, `select * from messages`, 0},
-		{"本人可见消息", e.user, `select * from messages`, 1},
+		{"不能直接读取会话", e.user, `select * from conversations`, -1},
+		{"不能直接写会话", e.user, `update conversations set title_encrypted='x' where id='` + other + `'`, -1},
+		{"不能直接读取消息", e.user, `select * from messages`, -1},
+		{"管理员也不能直读聊天", e.admin, `select * from messages`, -1},
 		{"管理员可见全部成员", e.admin, `select * from profiles`, 3},
 		{"成员只见自己", e.user, `select * from profiles`, 1},
-		{"可以新建会话", e.user, `insert into conversations (user_id, model) values ('` + e.user + `','gpt-4.1')`, 1},
+		{"不能直接新建会话", e.user, `insert into conversations (user_id, model) values ('` + e.user + `','gpt-4.1')`, -1},
 		{"不能替他人建会话", e.user, `insert into conversations (user_id, model) values ('` + e.admin + `','gpt-4.1')`, -1},
 		{"未开通不能建会话", idle, `insert into conversations (user_id, model) values ('` + idle + `','gpt-4.1')`, -1},
 		{"未开通看不到模型", idle, `select * from model_pricing`, 0},
-		{"可以上传到自己的会话", e.user, `insert into storage.objects (bucket_id,name) values ('chat-attachments','` + e.user + `/` + mine + `/a.png')`, 1},
+		{"不能直接上传到自己的会话", e.user, `insert into storage.objects (bucket_id,name) values ('chat-attachments','` + e.user + `/` + mine + `/a.png')`, -1},
 		{"不能上传到他人目录", e.user, `insert into storage.objects (bucket_id,name) values ('chat-attachments','` + e.admin + `/` + other + `/a.png')`, -1},
 		{"不能上传到他人会话", e.user, `insert into storage.objects (bucket_id,name) values ('chat-attachments','` + e.user + `/` + other + `/a.png')`, -1},
 	} {

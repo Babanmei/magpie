@@ -7,6 +7,8 @@ class Profile {
     required this.isActive,
     required this.limit,
     required this.used,
+    this.balanceFen = 0,
+    this.isOwner = false,
   });
 
   factory Profile.fromJson(Map<String, dynamic> j) => Profile(
@@ -17,6 +19,8 @@ class Profile {
         isActive: j['is_active'] as bool,
         limit: j['monthly_token_limit'] as int,
         used: j['tokens_used_month'] as int,
+        balanceFen: j['balance_cny_fen'] as int? ?? 0,
+        isOwner: j['is_owner'] as bool? ?? false,
       );
 
   final String id;
@@ -26,6 +30,8 @@ class Profile {
   final bool isActive;
   final int limit;
   final int used;
+  final int balanceFen;
+  final bool isOwner;
 
   bool get isAdmin => isActive && role == 'admin';
 }
@@ -42,6 +48,13 @@ class ProviderKeyInfo {
     required this.weight,
     this.cooldownUntil,
     this.lastError,
+    this.ownerId = '',
+    this.ownerEmail = '',
+    this.allowedModels = const [],
+    this.monthlyTokenLimit,
+    this.revenueShareBp = 0,
+    this.tokensUsed = 0,
+    this.chargeCnyFen = 0,
   });
 
   factory ProviderKeyInfo.fromJson(Map<String, dynamic> j) => ProviderKeyInfo(
@@ -54,6 +67,13 @@ class ProviderKeyInfo {
         weight: j['weight'] as int,
         cooldownUntil: DateTime.tryParse(j['cooldown_until'] as String? ?? ''),
         lastError: j['last_error'] as String?,
+        ownerId: j['owner_id'] as String? ?? '',
+        ownerEmail: j['owner_email'] as String? ?? '',
+        allowedModels: [for (final m in (j['allowed_models'] as List? ?? const [])) m.toString()],
+        monthlyTokenLimit: j['monthly_token_limit'] as int?,
+        revenueShareBp: j['revenue_share_bp'] as int? ?? 0,
+        tokensUsed: j['tokens_used_month'] as int? ?? 0,
+        chargeCnyFen: j['charge_cny_fen'] as int? ?? 0,
       );
 
   final String id;
@@ -65,6 +85,13 @@ class ProviderKeyInfo {
   final int weight;
   final DateTime? cooldownUntil;
   final String? lastError;
+  final String ownerId;
+  final String ownerEmail;
+  final List<String> allowedModels;
+  final int? monthlyTokenLimit;
+  final int revenueShareBp;
+  final int tokensUsed;
+  final int chargeCnyFen;
 
   bool get isCooling => cooldownUntil?.isAfter(DateTime.now()) ?? false;
 }

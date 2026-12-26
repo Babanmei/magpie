@@ -83,15 +83,44 @@ func (s *Server) listKeys(c *gin.Context) {
 }
 
 type createKeyReq struct {
-	Provider  string  `json:"provider" binding:"required,oneof=anthropic openai google"`
-	Label     string  `json:"label" binding:"required,max=100"`
-	APIKey    string  `json:"api_key" binding:"required,max=2000"`
-	BaseURL   *string `json:"base_url"`
-	ProxyURL  *string `json:"proxy_url"`
-	OpenAIAPI string  `json:"openai_api" binding:"omitempty,oneof=responses chat_completions"`
-	Priority  *int    `json:"priority"`
-	Weight    *int    `json:"weight" binding:"omitempty,min=1,max=1000"`
-	RPMLimit  *int    `json:"rpm_limit" binding:"omitempty,min=1"`
+	Provider          string   `json:"provider" binding:"required,oneof=anthropic openai google"`
+	Label             string   `json:"label" binding:"required,max=100"`
+	APIKey            string   `json:"api_key" binding:"required,max=2000"`
+	BaseURL           *string  `json:"base_url"`
+	ProxyURL          *string  `json:"proxy_url"`
+	OpenAIAPI         string   `json:"openai_api" binding:"omitempty,oneof=responses chat_completions"`
+	Priority          *int     `json:"priority"`
+	Weight            *int     `json:"weight" binding:"omitempty,min=1,max=1000"`
+	RPMLimit          *int     `json:"rpm_limit" binding:"omitempty,min=1"`
+	OwnerID           string   `json:"owner_id"`
+	AllowedModels     []string `json:"allowed_models"`
+	MonthlyTokenLimit *int64   `json:"monthly_token_limit" binding:"omitempty,min=1"`
+	RevenueShareBP    int      `json:"revenue_share_bp" binding:"min=0,max=10000"`
+}
+
+func (s *Server) checkKeyAssignment(ctx context.Context, ownerID string, models []string, limit *int64) error {
+	for _, model := range models {
+		if _, err := s.store.Model(ctx, model); err != nil {
+			return errors.New("allowed_models 包含不可用的模型")
+		}
+	}
+	if ownerID == "" {
+		return nil
+	}
+	if _, err := uuid.Parse(ownerID); err != nil {
+		return errors.New("owner_id 必须是 UUID")
+	}
+	owner, err := s.store.Profile(ctx, ownerID)
+	if err != nil || !owner.IsActive {
+		return errors.New("贡献者不存在或尚未开通")
+	}
+	if len(models) == 0 {
+		return errors.New("贡献者 Key 必须至少指定一个模型")
+	}
+	if limit == nil || *limit <= 0 {
+		return errors.New("贡献者 Key 必须设置独立的月 Token 上限")
+	}
+	return nil
 }
 
 func (s *Server) createKey(c *gin.Context) {
@@ -103,9 +132,14 @@ func (s *Server) createKey(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if err := s.checkKeyAssignment(c.Request.Context(), r.OwnerID, r.AllowedModels, r.MonthlyTokenLimit); err != nil {
+		fail(c, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	secret := strings.TrimSpace(r.APIKey)
 	k := db.KeyInfo{ID: uuid.NewString(), Provider: r.Provider, Label: r.Label, BaseURL: blankToNil(r.BaseURL), ProxyURL: blankToNil(r.ProxyURL),
-		OpenAIAPI: "responses", Priority: 10, Weight: 1, RPMLimit: r.RPMLimit, Status: "active"}
+		OpenAIAPI: "responses", Priority: 10, Weight: 1, RPMLimit: r.RPMLimit, Status: "active", OwnerID: r.OwnerID,
+		AllowedModels: r.AllowedModels, MonthlyTokenLimit: r.MonthlyTokenLimit, RevenueShareBP: r.RevenueShareBP}
 	if r.OpenAIAPI != "" {
 		k.OpenAIAPI = r.OpenAIAPI
 	}
@@ -128,7 +162,7 @@ func (s *Server) createKey(c *gin.Context) {
 		return
 	}
 	s.audit(c, "key.create", k.Provider+" / "+k.Label, gin.H{"id": k.ID})
-	s.reloadPool(c)
+	s.reloadPool(c, false)
 	c.JSON(http.StatusCreated, maskKey(k))
 }
 
@@ -142,6 +176,30 @@ func (s *Server) patchKey(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	current, err := s.store.KeyByID(c.Request.Context(), id)
+	if err != nil {
+		failErr(c, err)
+		return
+	}
+	ownerID, models := current.OwnerID, current.AllowedModels
+	if r.OwnerID != nil {
+		ownerID = *r.OwnerID
+	}
+	if r.AllowedModels != nil {
+		models = *r.AllowedModels
+	}
+	limit := current.MonthlyTokenLimit
+	if r.MonthlyTokenLimit != nil {
+		if *r.MonthlyTokenLimit == 0 {
+			limit = nil
+		} else {
+			limit = r.MonthlyTokenLimit
+		}
+	}
+	if err := s.checkKeyAssignment(c.Request.Context(), ownerID, models, limit); err != nil {
+		fail(c, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	k, err := s.store.PatchKey(c.Request.Context(), id, r)
 	if err != nil {
 		failErr(c, err)
@@ -151,7 +209,8 @@ func (s *Server) patchKey(c *gin.Context) {
 		r.ProxyURL = maskKey(k).ProxyURL
 	}
 	s.audit(c, "key.update", k.Provider+" / "+k.Label, r)
-	s.reloadPool(c)
+	// 显式把 Key 设为 active 是手动恢复，必须清除内存冷却；其他更新保留冷却。
+	s.reloadPool(c, r.Status != nil && *r.Status == "active")
 	c.JSON(http.StatusOK, maskKey(k))
 }
 
@@ -166,7 +225,7 @@ func (s *Server) deleteKey(c *gin.Context) {
 		return
 	}
 	s.audit(c, "key.delete", name, nil)
-	s.reloadPool(c)
+	s.reloadPool(c, false)
 	c.Status(http.StatusNoContent)
 }
 
@@ -179,8 +238,9 @@ func (s *Server) refreshKeys(c *gin.Context) {
 }
 
 // reloadPool 失败时不影响本次写入结果，定时刷新会补上。
-func (s *Server) reloadPool(c *gin.Context) {
-	if err := s.pool.Refresh(c.Request.Context(), true); err != nil {
+// 普通 Key 管理操作不能清除内存中的失败冷却；显式手动恢复可以 force=true。
+func (s *Server) reloadPool(c *gin.Context, force bool) {
+	if err := s.pool.Refresh(c.Request.Context(), force); err != nil {
 		slog.Error("刷新 Key 池失败", "err", err)
 	}
 }
@@ -224,12 +284,40 @@ func (s *Server) adminModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"models": ms})
 }
 
+type modelReq struct {
+	Provider        string  `json:"provider" binding:"required,oneof=anthropic openai google"`
+	UpstreamModel   *string `json:"upstream_model"`
+	DisplayName     string  `json:"display_name" binding:"required"`
+	SupportsImage   bool    `json:"supports_image"`
+	SupportsPDF     bool    `json:"supports_pdf"`
+	SupportsTools   bool    `json:"supports_tools"`
+	ContextWindow   int     `json:"context_window" binding:"required,min=1"`
+	MaxOutputTokens int     `json:"max_output_tokens" binding:"required,min=1"`
+	InputPrice      *int64  `json:"input_cny_fen_per_1m" binding:"omitempty,min=0"`
+	OutputPrice     *int64  `json:"output_cny_fen_per_1m" binding:"omitempty,min=0"`
+	CacheReadPrice  *int64  `json:"cache_read_cny_fen_per_1m" binding:"omitempty,min=0"`
+	CacheWritePrice *int64  `json:"cache_write_cny_fen_per_1m" binding:"omitempty,min=0"`
+	Multiplier      float64 `json:"credit_multiplier" binding:"min=0,max=9999"`
+	SortOrder       int     `json:"sort_order"`
+	IsEnabled       bool    `json:"is_enabled"`
+}
+
+func (r modelReq) model(name string) db.Model {
+	m := db.Model{Model: name, Provider: r.Provider, UpstreamModel: r.UpstreamModel, DisplayName: r.DisplayName,
+		SupportsImage: r.SupportsImage, SupportsPDF: r.SupportsPDF, SupportsTools: r.SupportsTools,
+		ContextWindow: r.ContextWindow, MaxOutputTokens: r.MaxOutputTokens, Multiplier: r.Multiplier,
+		SortOrder: r.SortOrder, IsEnabled: r.IsEnabled, InputPrice: r.InputPrice, OutputPrice: r.OutputPrice,
+		CacheReadPrice: r.CacheReadPrice, CacheWritePrice: r.CacheWritePrice}
+	m.PricingConfigured = r.InputPrice != nil && r.OutputPrice != nil && r.CacheReadPrice != nil && r.CacheWritePrice != nil
+	return m
+}
+
 func (s *Server) putModel(c *gin.Context) {
-	var m db.Model
-	if !bind(c, &m) {
+	var r modelReq
+	if !bind(c, &r) {
 		return
 	}
-	m.Model = strings.Trim(c.Param("model"), "/")
+	m := r.model(strings.Trim(c.Param("model"), "/"))
 	if m.Model == "" {
 		fail(c, http.StatusBadRequest, "invalid_request", "缺少模型名")
 		return

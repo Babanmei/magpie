@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,11 +17,15 @@ import (
 // Record 是 provider_keys 中一条 active 记录。
 type Record struct {
 	llm.ProviderKey
-	Encrypted     string
-	Priority      int
-	Weight        int
-	RPMLimit      int
-	CooldownUntil time.Time
+	Encrypted         string
+	Priority          int
+	Weight            int
+	RPMLimit          int
+	CooldownUntil     time.Time
+	OwnerID           string
+	AllowedModels     []string
+	MonthlyTokenLimit *int64
+	RevenueShareBP    int
 }
 
 type Store interface {
@@ -102,7 +107,7 @@ func (e *ErrNoKey) Error() string {
 	return fmt.Sprintf("没有可用的 Key（%s 后重试）", e.RetryAfter)
 }
 
-func (p *Pool) Pick(provider string, exclude map[string]bool) (llm.ProviderKey, error) {
+func (p *Pool) Pick(provider, model string, exclude map[string]bool) (llm.ProviderKey, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -115,6 +120,13 @@ func (p *Pool) Pick(provider string, exclude map[string]bool) (llm.ProviderKey, 
 	}
 	for _, e := range p.keys {
 		if e.Provider != provider || exclude[e.ID] {
+			continue
+		}
+		// 平台 Key 默认服务该厂商全部模型；贡献者 Key 必须显式映射模型。
+		if len(e.AllowedModels) > 0 && !slices.Contains(e.AllowedModels, model) {
+			continue
+		}
+		if e.OwnerID != "" && len(e.AllowedModels) == 0 {
 			continue
 		}
 		if e.CooldownUntil.After(now) {
@@ -186,7 +198,7 @@ func (p *Pool) ReportFailure(id string, err *llm.UpstreamError) {
 		defer p.wg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if werr := p.store.ReportKeyFailure(ctx, id, until, exhausted, err.Error()); werr != nil {
+		if werr := p.store.ReportKeyFailure(ctx, id, until, exhausted, fmt.Sprintf("%s (HTTP %d)", err.Kind, err.Status)); werr != nil {
 			slog.Error("回写 Key 状态失败", "key_id", id, "err", werr)
 		}
 	}()

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation } from 'react-router';
-import { api, ApiError, auth, num, site, time, usd, type ApiKey, type MyUsage, type Profile } from '../api';
+import { api, ApiError, auth, cny, num, site, time, type ApiKey, type MyUsage, type Profile } from '../api';
 import { Bird, Check, Code, Copy, Dialog, Field, Meter, optNum, Page, State, Table, Tag, useLoad } from '../ui';
 import { Audit, AllApiKeys, Members, Models, Overview, ProviderKeys, Reports } from './admin';
+import { AdminContributions, MyContributions, Payments, WalletPage } from './wallet';
 
 export function Console() {
   const { pathname } = useLocation();
@@ -29,6 +30,8 @@ export function Console() {
         <nav aria-label="控制台">
           <NavLink end to="/console">我的用量</NavLink>
           <NavLink to="/console/keys">我的 API Key</NavLink>
+          <NavLink to="/console/wallet">我的 RMB 钱包</NavLink>
+          <NavLink to="/console/contributions">我的贡献</NavLink>
           <Link to="/docs">接入文档</Link>
           {me.role === 'admin' && <>
             <h2>管理</h2>
@@ -37,6 +40,8 @@ export function Console() {
             <NavLink to="/console/admin/provider-keys">厂商 Key</NavLink>
             <NavLink to="/console/admin/models">模型与定价</NavLink>
             <NavLink to="/console/admin/reports">用量报表</NavLink>
+            <NavLink to="/console/admin/contributions">贡献与分成</NavLink>
+            {me.is_owner && <NavLink to="/console/admin/payments">mock 充值</NavLink>}
             <NavLink to="/console/admin/api-keys">全员 API Key</NavLink>
             <NavLink to="/console/admin/audit">操作日志</NavLink>
           </>}
@@ -47,12 +52,16 @@ export function Console() {
         <Routes>
           <Route index element={<Usage />} />
           <Route path="keys" element={<Keys />} />
+          <Route path="wallet" element={<WalletPage />} />
+          <Route path="contributions" element={<MyContributions />} />
           {me.role === 'admin' && <Route path="admin">
             <Route index element={<Overview />} />
             <Route path="members" element={<Members me={me} />} />
             <Route path="provider-keys" element={<ProviderKeys />} />
             <Route path="models" element={<Models />} />
             <Route path="reports" element={<Reports />} />
+            <Route path="contributions" element={<AdminContributions me={me} />} />
+            {me.is_owner && <Route path="payments" element={<Payments />} />}
             <Route path="api-keys" element={<AllApiKeys />} />
             <Route path="audit" element={<Audit />} />
           </Route>}
@@ -77,9 +86,9 @@ function Usage() {
       </section>
       <h2>按模型</h2>
       <Table head={['模型', '请求', '输入', '输出', '计费 Token', '费用']} empty={<>本月还没有调用。<Link to="/console/keys">创建一把 API Key</Link> 开始使用。</>}>
-        {data.by_model.map((r) => <tr key={r.key}><td>{r.key}</td><td>{num(r.requests)}</td><td>{num(r.input_tokens + r.cache_read_tokens + r.cache_creation_tokens)}</td><td>{num(r.output_tokens)}</td><td>{num(r.charged_tokens)}</td><td>{usd(r.cost_micro_usd)}</td></tr>)}
+        {data.by_model.map((r) => <tr key={r.key}><td>{r.key}</td><td>{num(r.requests)}</td><td>{num(r.input_tokens + r.cache_read_tokens + r.cache_creation_tokens)}</td><td>{num(r.output_tokens)}</td><td>{num(r.charged_tokens)}</td><td>{cny(r.cost_cny_fen)}</td></tr>)}
       </Table>
-      {t && <p className="sum">合计 {num(t.requests)} 次请求，{usd(t.cost_micro_usd)}</p>}
+      {t && <p className="sum">合计 {num(t.requests)} 次请求，{cny(t.cost_cny_fen)}</p>}
     </Page>
   );
 }

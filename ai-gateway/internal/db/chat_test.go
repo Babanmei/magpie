@@ -35,7 +35,8 @@ func TestRepairAndFit(t *testing.T) {
 }
 
 func TestMoneyRounding(t *testing.T) {
-	m := Model{InputPrice: 3_000_000, OutputPrice: 15_000_000, CacheReadPrice: 300_000, Multiplier: 1.15}
+	price := func(v int64) *int64 { return &v }
+	m := Model{InputPrice: price(3_000_000), OutputPrice: price(15_000_000), CacheReadPrice: price(300_000), Multiplier: 1.15}
 	if c := m.Cost(llm.Usage{InputTokens: 1, CacheReadTokens: 1}); c != 4 { // 3.3 向上取整
 		t.Fatal(c)
 	}

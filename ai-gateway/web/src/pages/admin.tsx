@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import {
-  api, num, request, site, thisMonth, time, usd, vendor,
+  api, cny, num, request, site, thisMonth, time, vendor,
   type AdminUsage, type ApiKey, type AuditLog, type Invitation, type Model, type Profile, type ProviderKey, type UsageRow,
 } from '../api';
 import { Check, Code, Dialog, Field, Meter, optNum, Page, State, Table, Tag, useLoad } from '../ui';
@@ -30,7 +30,7 @@ export function Overview() {
         </ul>
       )}
       <dl className="figures">
-        <div><dt>费用</dt><dd>{usd(t?.cost_micro_usd ?? 0)}</dd></div>
+        <div><dt>费用</dt><dd>{cny(t?.cost_cny_fen ?? 0)}</dd></div>
         <div><dt>计费 Token</dt><dd>{num(t?.charged_tokens ?? 0)}</dd></div>
         <div><dt>请求</dt><dd>{num(t?.requests ?? 0)}</dd></div>
         <div><dt>使用过的成员</dt><dd>{data.u.by_user.length}</dd></div>
@@ -45,16 +45,16 @@ export function Overview() {
 
 function Days({ rows }: { rows: UsageRow[] }) {
   if (!rows.length) return <State>本月还没有调用</State>;
-  const max = Math.max(...rows.map((r) => r.cost_micro_usd), 1);
+  const max = Math.max(...rows.map((r) => r.cost_cny_fen), 1);
   const month = rows[0].key.slice(0, 7);
   const count = new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate();
   const by = new Map(rows.map((r) => [r.key, r]));
   return (
-    <div className="days" role="img" aria-label={`每日费用，最高 ${usd(max)}`}>
+    <div className="days" role="img" aria-label={`每日费用，最高 ${cny(max)}`}>
       {Array.from({ length: count }, (_, i) => {
         const key = `${month}-${String(i + 1).padStart(2, '0')}`;
         const r = by.get(key);
-        return <div key={key} title={`${key}　${usd(r?.cost_micro_usd ?? 0)}　${num(r?.requests ?? 0)} 次`}><i style={{ height: `${((r?.cost_micro_usd ?? 0) / max) * 100}%` }} /><span>{i % 5 === 0 ? i + 1 : ''}</span></div>;
+        return <div key={key} title={`${key}　${cny(r?.cost_cny_fen ?? 0)}　${num(r?.requests ?? 0)} 次`}><i style={{ height: `${((r?.cost_cny_fen ?? 0) / max) * 100}%` }} /><span>{i % 5 === 0 ? i + 1 : ''}</span></div>;
       })}
     </div>
   );
@@ -63,7 +63,7 @@ function Days({ rows }: { rows: UsageRow[] }) {
 function UsageTable({ rows, name }: { rows: UsageRow[]; name: string }) {
   return (
     <Table head={[name, '请求', '输入', '输出', '缓存读取', '缓存写入', '计费 Token', '费用']} empty="没有记录">
-      {rows.map((r) => <tr key={r.key}><td>{r.key}</td><td>{num(r.requests)}</td><td>{num(r.input_tokens)}</td><td>{num(r.output_tokens)}</td><td>{num(r.cache_read_tokens)}</td><td>{num(r.cache_creation_tokens)}</td><td>{num(r.charged_tokens)}</td><td>{usd(r.cost_micro_usd)}</td></tr>)}
+      {rows.map((r) => <tr key={r.key}><td>{r.key}</td><td>{num(r.requests)}</td><td>{num(r.input_tokens)}</td><td>{num(r.output_tokens)}</td><td>{num(r.cache_read_tokens)}</td><td>{num(r.cache_creation_tokens)}</td><td>{num(r.charged_tokens)}</td><td>{cny(r.cost_cny_fen)}</td></tr>)}
     </Table>
   );
 }
@@ -173,24 +173,30 @@ export function Members({ me }: { me: Profile }) {
 // ---- 厂商 Key ----
 
 export function ProviderKeys() {
-  const { data, error, reload } = useLoad(() => api<{ keys: ProviderKey[] }>('/admin/keys'));
+  const { data, error, reload } = useLoad(async () => {
+    const [k, u, m] = await Promise.all([api<{ keys: ProviderKey[] }>('/admin/keys'), api<{ users: Profile[] }>('/admin/users'), api<{ models: Model[] }>('/admin/models')]);
+    return { keys: k.keys, users: u.users, models: m.models };
+  });
   const [edit, setEdit] = useState<ProviderKey | 'new'>();
   const [del, setDel] = useState<ProviderKey>();
   if (!data) return <State error={error} retry={reload} />;
   return (
-    <Page title="厂商 Key" note="优先级数字小的先用，同一优先级按权重分配。出错的 Key 会自动冷却并换下一把。" actions={<button className="primary" onClick={() => setEdit('new')}>添加 Key</button>}>
-      <Table head={['厂商 / 名称', 'Key', '状态', '优先级 / 权重', '每分钟上限', '最近使用', '']} empty="还没有厂商 Key。添加后，成员就能使用对应厂商的模型。">
+    <Page title="厂商 Key" note="平台 Key 服务对应厂商的全部模型；贡献者 Key 只服务所选模型，并独立统计月 Token、扣款和分成。" actions={<button className="primary" onClick={() => setEdit('new')}>添加 Key</button>}>
+      <Table head={['厂商 / 名称', 'Key', '归属 / 模型', '状态', '优先级 / 权重', '月 Token / 分成', '最近使用', '']} empty="还没有厂商 Key。添加后，成员就能使用对应厂商的模型。">
         {data.keys.map((k) => (
           <tr key={k.id}>
             <td><b>{vendor[k.provider]}</b><small>{k.label}</small></td><td><code>…{k.key_hint}</code></td>
+            <td>{k.owner_email || '平台 Key'}<small>{k.allowed_models?.length ? `${k.allowed_models.length} 个模型` : '全部模型'}</small></td>
             <td>{k.status === 'disabled' ? <Tag>已停用</Tag> : k.status === 'exhausted' ? <Tag tone="bad">余额耗尽</Tag> : cooling(k) ? <Tag tone="warn">冷却至 {time(k.cooldown_until).slice(-5)}</Tag> : <Tag tone="ok">可用</Tag>}
               {k.last_error && (k.status === 'exhausted' || cooling(k)) && <small className="clip" title={k.last_error}>{k.last_error}</small>}</td>
-            <td>{k.priority} / {k.weight}</td><td>{k.rpm_limit ?? '不限'}</td><td>{time(k.last_used_at)}</td>
+            <td>{k.priority} / {k.weight}<small>{k.rpm_limit ?? '不限'} 次/分</small></td>
+            <td>{k.monthly_token_limit == null ? '不限' : `${num(k.tokens_used_month)} / ${num(k.monthly_token_limit)}`}<small>分成 {(k.revenue_share_bp / 100).toFixed(2)}%</small></td>
+            <td>{time(k.last_used_at)}</td>
             <td className="row-actions"><button onClick={() => setEdit(k)}>编辑</button><button onClick={() => setDel(k)}>删除</button></td>
           </tr>
         ))}
       </Table>
-      {edit && <ProviderKeyDialog k={edit === 'new' ? undefined : edit} onClose={() => setEdit(undefined)} onSaved={() => { setEdit(undefined); reload(); }} />}
+      {edit && <ProviderKeyDialog k={edit === 'new' ? undefined : edit} users={data.users} models={data.models} onClose={() => setEdit(undefined)} onSaved={() => { setEdit(undefined); reload(); }} />}
       {del && (
         <Dialog title={`删除 ${vendor[del.provider]} / ${del.label}？`} submit="删除" danger onClose={() => setDel(undefined)} onSubmit={async () => { await api(`/admin/keys/${del.id}`, 'DELETE'); setDel(undefined); reload(); }}>
           <p>删除后不能恢复，历史账目会保留。只想暂停使用时，可以改为停用。</p>
@@ -200,19 +206,32 @@ export function ProviderKeys() {
   );
 }
 
-function ProviderKeyDialog({ k, onClose, onSaved }: { k?: ProviderKey; onClose: () => void; onSaved: () => void }) {
+function ProviderKeyDialog({ k, users, models, onClose, onSaved }: { k?: ProviderKey; users: Profile[]; models: Model[]; onClose: () => void; onSaved: () => void }) {
   const [provider, setProvider] = useState(k?.provider ?? 'anthropic');
+  const [contributor, setContributor] = useState(!!k?.owner_id);
+  const [owner, setOwner] = useState(k?.owner_id ?? '');
   return (
     <Dialog title={k ? `编辑 ${vendor[k.provider]} / ${k.label}` : '添加厂商 Key'} submit={k ? '保存' : '添加'} onClose={onClose} onSubmit={async (f) => {
       const proxy = String(f.get('proxy') ?? '');
       const common = { label: f.get('label'), base_url: f.get('base'), priority: Number(f.get('priority')), weight: Number(f.get('weight')), ...(provider === 'openai' && { openai_api: f.get('openai_api') }) };
+      const allowedModels = contributor ? f.getAll('models').map(String) : [];
+      const monthly = contributor ? Number(f.get('limit')) : 0;
+      const share = Number(f.get('share') ?? 0) * 100;
+      if (contributor) {
+        if (!owner) throw new Error('请选择贡献者');
+        if (!allowedModels.length) throw new Error('请至少选择一个模型');
+        if (!Number.isInteger(monthly) || monthly <= 0) throw new Error('贡献者 Key 必须填写正整数月 Token 上限');
+        if (!Number.isFinite(share) || share < 0 || share > 10000) throw new Error('分成比例必须在 0–100% 之间');
+      }
+      const assignment = { owner_id: contributor ? owner : '', allowed_models: allowedModels, revenue_share_bp: contributor ? Math.round(share) : 0,
+        ...(contributor ? { monthly_token_limit: monthly } : k ? { monthly_token_limit: 0 } : {}) };
       if (k) {
         const on = f.get('active') === 'on';
         // 只有状态真的改变，或管理员要求恢复时才提交 status：提交 active 会清除冷却
         const status = on !== (k.status !== 'disabled') || f.get('reset') === 'on' ? { status: on ? 'active' : 'disabled' } : {};
-        await api(`/admin/keys/${k.id}`, 'PATCH', { ...common, ...status, rpm_limit: optNum(f.get('rpm')) ?? 0, ...(proxy !== (k.proxy_url ?? '') && { proxy_url: proxy }) });
+        await api(`/admin/keys/${k.id}`, 'PATCH', { ...common, ...assignment, ...status, rpm_limit: optNum(f.get('rpm')) ?? 0, ...(proxy !== (k.proxy_url ?? '') && { proxy_url: proxy }) });
       } else {
-        await api('/admin/keys', 'POST', { ...common, provider, api_key: f.get('key'), proxy_url: proxy, rpm_limit: optNum(f.get('rpm')) });
+        await api('/admin/keys', 'POST', { ...common, ...assignment, provider, api_key: f.get('key'), proxy_url: proxy, rpm_limit: optNum(f.get('rpm')) });
       }
       onSaved();
     }}>
@@ -222,6 +241,15 @@ function ProviderKeyDialog({ k, onClose, onSaved }: { k?: ProviderKey; onClose: 
       </div>}
       {k ? <Field label="名称"><input name="label" defaultValue={k.label} required maxLength={100} /></Field>
         : <Field label="API Key" hint="加密保存，之后只显示末 4 位"><input name="key" type="password" autoComplete="off" required /></Field>}
+      <Check name="contributor" label="作为贡献者 Key（由成员共享收益）" checked={contributor} onChange={(e) => setContributor(e.target.checked)} />
+      {contributor && <>
+        <Field label="贡献者"><select value={owner} onChange={(e) => setOwner(e.target.value)} required><option value="">请选择已开通成员</option>{users.filter((u) => u.is_active).map((u) => <option key={u.id} value={u.id}>{u.email}</option>)}</select></Field>
+        <div className="two">
+          <Field label="独立月 Token 上限"><input name="limit" type="number" min={1} step={1} defaultValue={k?.monthly_token_limit ?? ''} required /></Field>
+          <Field label="收益分成（%）" hint="例如 20 表示 20%"><input name="share" type="number" min={0} max={100} step="0.01" defaultValue={(k?.revenue_share_bp ?? 0) / 100} required /></Field>
+        </div>
+        <fieldset><legend>允许使用的模型</legend><div className="checks">{models.filter((m) => m.is_enabled).map((m) => <Check key={m.model} name="models" value={m.model} label={m.display_name} defaultChecked={k?.allowed_models?.includes(m.model) ?? false} />)}</div></fieldset>
+      </>}
       {k && <Check name="active" label="启用" defaultChecked={k.status !== 'disabled'} />}
       {k && (k.status === 'exhausted' || cooling(k)) && <Check name="reset" label="问题已解决，立即恢复使用" />}
       <div className="three">
@@ -242,15 +270,15 @@ export function Models() {
   const { data, error, reload } = useLoad(() => api<{ models: Model[] }>('/admin/models'));
   const [edit, setEdit] = useState<Model | 'new'>();
   if (!data) return <State error={error} retry={reload} />;
-  const price = (n: number) => `$${n / 1e6}`;
+  const price = (n: number | null) => n == null ? '未配置' : `${num(n)} 分 / 1M`;
   return (
-    <Page title="模型与定价" note="价格只用于统计费用，请按厂商官网核对。单位是美元每百万 Token。" actions={<button className="primary" onClick={() => setEdit('new')}>添加模型</button>}>
+    <Page title="模型与定价" note="人民币价格以“分 / 1M Token”保存，由管理员按厂商报价填写；四项都留空表示未配置，此时不能调用。" actions={<button className="primary" onClick={() => setEdit('new')}>添加模型</button>}>
       <Table head={['模型', '厂商', '状态', '输入 / 输出', '缓存读 / 写', '倍率', '能力', '']} empty="还没有模型">
         {data.models.map((m) => (
           <tr key={m.model}>
             <td><b>{m.display_name}</b><small><code>{m.model}</code></small></td><td>{vendor[m.provider]}</td>
-            <td>{m.is_enabled ? <Tag tone="ok">已启用</Tag> : <Tag>已停用</Tag>}</td>
-            <td>{price(m.input_micro_usd_per_1m)} / {price(m.output_micro_usd_per_1m)}</td><td>{price(m.cache_read_micro_usd_per_1m)} / {price(m.cache_write_micro_usd_per_1m)}</td>
+            <td>{m.is_enabled ? <Tag tone="ok">已启用</Tag> : <Tag>已停用</Tag>}{!m.pricing_configured && <Tag tone="warn">价格待填</Tag>}</td>
+            <td>{price(m.input_cny_fen_per_1m)} / {price(m.output_cny_fen_per_1m)}</td><td>{price(m.cache_read_cny_fen_per_1m)} / {price(m.cache_write_cny_fen_per_1m)}</td>
             <td>{m.credit_multiplier}</td><td>{[m.supports_image && '图片', m.supports_pdf && 'PDF', m.supports_tools && '工具'].filter(Boolean).join('、') || '仅文本'}</td>
             <td className="row-actions"><button onClick={() => setEdit(m)}>编辑</button></td>
           </tr>
@@ -261,19 +289,39 @@ export function Models() {
   );
 }
 
+const modelPrices = [
+  { key: 'input', label: '输入', field: 'input_cny_fen_per_1m' },
+  { key: 'output', label: '输出', field: 'output_cny_fen_per_1m' },
+  { key: 'cache_read', label: '缓存读取', field: 'cache_read_cny_fen_per_1m' },
+  { key: 'cache_write', label: '缓存写入', field: 'cache_write_cny_fen_per_1m' },
+] as const;
+type ModelPriceField = typeof modelPrices[number]['field'];
+
 function ModelDialog({ m, exists, onClose, onSaved }: { m?: Model; exists: string[]; onClose: () => void; onSaved: () => void }) {
-  const prices = [['input', '输入'], ['output', '输出'], ['cache_read', '缓存读取'], ['cache_write', '缓存写入']] as const;
+  const initialPrice = (field: ModelPriceField) => {
+    const value = m?.[field];
+    return value == null ? '' : value / 100;
+  };
   return (
     <Dialog title={m ? `编辑 ${m.display_name}` : '添加模型'} submit="保存" onClose={onClose} onSubmit={async (f) => {
       const id = m?.model ?? String(f.get('model')).trim();
       if (!m && exists.includes(id)) throw new Error('已有同名模型，请直接编辑它');
       const n = (k: string) => Number(f.get(k));
       const on = (k: string) => f.get(k) === 'on';
+      const rawPrices = modelPrices.map((p) => String(f.get(p.key) ?? '').trim());
+      const filled = rawPrices.filter((v) => v !== '').length;
+      if (filled !== 0 && filled !== modelPrices.length) throw new Error('四项人民币价格要么全部填写，要么全部留空；留空表示未配置');
+      const priceValues = rawPrices.map((v) => {
+        if (v === '') return null;
+        const yuan = Number(v);
+        if (!Number.isFinite(yuan) || yuan < 0) throw new Error('价格必须是大于或等于 0 的数字');
+        return Math.round(yuan * 100);
+      });
       await api(`/admin/models/${id.split('/').map(encodeURIComponent).join('/')}`, 'PUT', {
         provider: f.get('provider'), upstream_model: f.get('upstream'), display_name: f.get('display'),
         supports_image: on('image'), supports_pdf: on('pdf'), supports_tools: on('tools'), is_enabled: on('enabled'),
         context_window: n('context'), max_output_tokens: n('output_max'), credit_multiplier: n('multiplier'), sort_order: n('sort'),
-        ...Object.fromEntries(prices.map(([k]) => [`${k}_micro_usd_per_1m`, Math.round(n(k) * 1e6)])),
+        ...Object.fromEntries(modelPrices.map((p, i) => [p.field, priceValues[i]])),
       });
       site.models = (await fetch('/site/config').then((r) => r.json()).catch(() => site)).models;
       onSaved();
@@ -286,8 +334,9 @@ function ModelDialog({ m, exists, onClose, onSaved }: { m?: Model; exists: strin
         <Field label="上下文窗口"><input name="context" type="number" min={1} defaultValue={m?.context_window ?? 200_000} required /></Field>
         <Field label="最大输出 Token"><input name="output_max" type="number" min={1} defaultValue={m?.max_output_tokens ?? 8192} required /></Field>
       </div>
-      <fieldset><legend>价格（美元 / 百万 Token）</legend><div className="four">
-        {prices.map(([k, label]) => <Field key={k} label={label}><input name={k} type="number" min={0} step="any" defaultValue={(m?.[`${k}_micro_usd_per_1m`] ?? 0) / 1e6} required /></Field>)}
+      <fieldset><legend>人民币价格（元 / 百万 Token）</legend>
+        <p className="hint">四项全部留空可先保存为草稿，但不会允许调用。不要根据美元价格自行换算。</p><div className="four">
+        {modelPrices.map((p) => <Field key={p.key} label={p.label}><input name={p.key} type="number" min={0} step="0.01" defaultValue={initialPrice(p.field)} /></Field>)}
       </div></fieldset>
       <div className="two">
         <Field label="额度倍率" hint="实际 Token 乘以它后计入额度"><input name="multiplier" type="number" min={0} max={9999} step="0.01" defaultValue={m?.credit_multiplier ?? 1} required /></Field>
@@ -328,7 +377,7 @@ export function Reports() {
       {failed && <p className="error" role="alert">{failed}</p>}
       <div className="tabs" role="tablist">{Object.entries(dims).map(([k, n]) => <button key={k} role="tab" aria-selected={dim === k} onClick={() => setDim(k as keyof typeof dims)}>{n}</button>)}</div>
       {rows && !error ? <UsageTable rows={rows} name={dims[dim]} /> : <State error={error} retry={reload} />}
-      {t && <p className="sum">合计 {num(t.requests)} 次请求，{num(t.charged_tokens)} 计费 Token，{usd(t.cost_micro_usd)}</p>}
+      {t && <p className="sum">合计 {num(t.requests)} 次请求，{num(t.charged_tokens)} 计费 Token，{cny(t.cost_cny_fen)}</p>}
     </Page>
   );
 }

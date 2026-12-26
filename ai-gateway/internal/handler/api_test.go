@@ -230,7 +230,11 @@ func TestAPIErrorsAndDisconnect(t *testing.T) {
 	res.Body.Read(make([]byte, 10))
 	start := time.Now()
 	cancel()
-	<-stopped
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("断开后上游仍在运行")
+	}
 	e.want(time.Since(start) < 3*time.Second, "断开后上游仍在运行")
 	e.srv.runs.wg.Wait()
 	e.want(e.scalar(`select count(*) from chat_requests where status = 'cancelled'`) == 1 &&

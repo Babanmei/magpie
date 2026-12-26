@@ -16,6 +16,7 @@ import '../widgets/message_view.dart';
 import 'admin_keys_screen.dart';
 import 'members_screen.dart';
 import 'usage_screen.dart';
+import 'wallet_screen.dart';
 
 const _maxFileBytes = 20 * 1024 * 1024;
 
@@ -343,6 +344,12 @@ class _Sidebar extends ConsumerWidget {
           title: const Text('用量'),
           onTap: () => go(UsageScreen(isAdmin: profile.isAdmin)),
         ),
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.account_balance_wallet),
+          title: const Text('钱包与贡献'),
+          onTap: () => go(const WalletScreen()),
+        ),
         if (profile.isAdmin) ...[
           ListTile(
             dense: true,
@@ -356,6 +363,19 @@ class _Sidebar extends ConsumerWidget {
             title: const Text('Key 池'),
             onTap: () => go(const AdminKeysScreen()),
           ),
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.handshake),
+            title: const Text('贡献与分成'),
+            onTap: () => go(AdminContributionsScreen(isOwner: profile.isOwner)),
+          ),
+          if (profile.isOwner)
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.payments),
+              title: const Text('mock 充值'),
+              onTap: () => go(const PaymentsScreen()),
+            ),
         ],
         ListTile(
           dense: true,

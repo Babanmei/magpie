@@ -34,7 +34,7 @@ type Server struct {
 }
 
 func New(cfg config.Config, store *db.Store, pool *keypool.Pool) *Server {
-	return &Server{cfg: cfg, store: store, pool: pool, files: storage.New(cfg.SupabaseURL, cfg.ServiceRoleKey),
+	return &Server{cfg: cfg, store: store, pool: pool, files: storage.New(cfg.SupabaseURL, cfg.ServiceRoleKey, cfg.MasterKey),
 		providers: llm.Providers(), runs: newRuns(), verifier: middleware.NewVerifier(cfg.SupabaseURL, cfg.JWTSecret),
 		auth: gotrue.New(cfg.SupabaseURL, cfg.ServiceRoleKey),
 		rpm:  &rpmLimiter{hits: map[string][]time.Time{}}, sigs: &signatures{m: map[string]*llm.ProviderMeta{}}}
@@ -83,6 +83,15 @@ func (s *Server) Router() *gin.Engine {
 	v1.PUT("/me/api-keys/:id", s.updateAPIKey)
 	v1.DELETE("/me/api-keys/:id", s.deleteAPIKey)
 	v1.GET("/me/usage", s.myUsage)
+	v1.GET("/me/wallet", s.myWallet)
+	v1.GET("/me/contributions", s.myContributions)
+	v1.GET("/conversations", s.conversations)
+	v1.POST("/conversations", s.createConversation)
+	v1.GET("/conversations/:id/messages", s.conversationMessages)
+	v1.GET("/conversations/:id/running", s.conversationRunning)
+	v1.PATCH("/conversations/:id", s.updateConversation)
+	v1.DELETE("/conversations/:id", s.deleteConversation)
+	v1.POST("/conversations/:id/attachments", s.uploadAttachment)
 	v1.POST("/chat/stream", s.chatStream)
 	v1.POST("/chat/requests/:id/cancel", s.cancelChat)
 
@@ -106,6 +115,15 @@ func (s *Server) Router() *gin.Engine {
 	a.DELETE("/invitations/:email", s.revokeInvitation)
 	a.GET("/audit-logs", s.auditLogs)
 	a.GET("/usage/export", s.exportUsage)
+	a.GET("/contributions", s.adminContributions)
+	a.GET("/revenue", s.adminRevenue)
+
+	owner := v1.Group("/admin", requireAdmin, s.requireOwner)
+	owner.GET("/payments", s.adminPayments)
+	owner.POST("/payments", s.createPayment)
+	owner.POST("/payments/:id/complete", s.completePayment)
+	owner.POST("/payments/:id/cancel", s.cancelPayment)
+	owner.POST("/revenue/settle", s.settleRevenue)
 
 	r.GET("/site/config", s.siteConfig)
 	site := web.Handler(s.cfg.SupabaseURL)
@@ -160,10 +178,13 @@ func (s *Server) requireActive(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
-	if err != nil || !p.IsActive {
+	// /v1/me 是本人档案读取接口：未开通用户也需要它来显示等待开通提示，
+	// 并获得服务端计算的 is_owner；其他接口仍必须要求账号已开通。
+	if err != nil || (!p.IsActive && c.FullPath() != "/v1/me") {
 		fail(c, http.StatusForbidden, "account_inactive", "账号尚未开通，请联系管理员")
 		return
 	}
+	p.IsOwner = s.cfg.OwnerEmail != "" && strings.EqualFold(p.Email, s.cfg.OwnerEmail)
 	c.Set(profileKey, p)
 }
 

@@ -160,6 +160,12 @@ func (s *Server) serveAPI(c *gin.Context, id string, m db.Model, r apiRequest, s
 		c.Header("Retry-After", "2")
 		oaFail(c, 429, "rate_limit_exceeded", "同时进行的 API 请求过多")
 		return
+	case errors.Is(err, db.ErrPricingRequired):
+		oaFail(c, 400, "price_required", err.Error())
+		return
+	case errors.Is(err, db.ErrInsufficientBalance):
+		oaFail(c, 402, "insufficient_balance", err.Error())
+		return
 	case err != nil:
 		oaErr(c, err)
 		return
@@ -256,9 +262,11 @@ func (s *Server) serveAPI(c *gin.Context, id string, m db.Model, r apiRequest, s
 
 func errorStatus(code string) int {
 	switch code {
-	case "upstream_rejected":
+	case "upstream_rejected", "price_required":
 		return 400
-	case "upstream_busy":
+	case "insufficient_balance":
+		return 402
+	case "upstream_busy", "key_quota_exceeded":
 		return 429
 	case "no_available_key", "server_restarting":
 		return 503

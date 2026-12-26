@@ -61,6 +61,8 @@ class AdminKeysScreen extends ConsumerWidget {
                         title: Text('${k.provider} / ${k.label}  …${k.hint}'),
                         subtitle: Text([
                           '${_status(k)}  ·  优先级 ${k.priority}  ·  权重 ${k.weight}',
+                          if (k.ownerEmail.isNotEmpty) '贡献者：${k.ownerEmail}',
+                          if (k.monthlyTokenLimit != null) '本月 ${k.tokensUsed} / ${k.monthlyTokenLimit} Token，分成 ${(k.revenueShareBp / 100).toStringAsFixed(2)}%，扣款 ¥${(k.chargeCnyFen / 100).toStringAsFixed(2)}',
                           if (k.lastError != null) k.lastError!,
                         ].join('\n')),
                         trailing: PopupMenuButton<String>(
