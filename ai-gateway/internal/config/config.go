@@ -29,7 +29,7 @@ type Config struct {
 	PublishableKey          string // 提供给官网登录使用，可公开
 	PublicURL               string // 官网地址，用于邀请邮件的跳转；为空时使用 Supabase 的 site_url
 	AllowInsecureURLs       bool   // 允许 http:// 的 base_url，仅限本地开发
-	OwnerEmail              string // 唯一总管理员邮箱；为空时总管理员功能关闭，不修改数据库角色
+	OwnerEmail              string // 唯一超级管理员邮箱；为空时完整管理功能关闭，不修改数据库角色
 }
 
 func Load() (Config, error) {

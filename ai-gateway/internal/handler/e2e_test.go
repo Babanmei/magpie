@@ -95,7 +95,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	cfg := config.Config{MasterKey: master, SupabaseURL: e.upstream.URL, ServiceRoleKey: "svc", JWTSecret: "s",
-		MaxHistoryMessages: 20, KeyCooldown: time.Minute, GenerationTimeout: 20 * time.Second, MaxConcurrentPerUser: 3, MaxAPIConcurrentPerUser: 3, AllowInsecureURLs: true}
+		MaxHistoryMessages: 20, KeyCooldown: time.Minute, GenerationTimeout: 20 * time.Second, MaxConcurrentPerUser: 3, MaxAPIConcurrentPerUser: 3, AllowInsecureURLs: true, OwnerEmail: "admin@x.com"}
 	pool := keypool.New(store, cfg.MasterKey, cfg.KeyCooldown)
 	e.srv = New(cfg, store, pool)
 	e.api = httptest.NewServer(e.srv.Router())
@@ -590,7 +590,7 @@ func TestRLS(t *testing.T) {
 		{"不能直接写会话", e.user, `update conversations set title_encrypted='x' where id='` + other + `'`, -1},
 		{"不能直接读取消息", e.user, `select * from messages`, -1},
 		{"管理员也不能直读聊天", e.admin, `select * from messages`, -1},
-		{"管理员可见全部成员", e.admin, `select * from profiles`, 3},
+		{"超级管理员也不直读全部成员", e.admin, `select * from profiles`, 1},
 		{"成员只见自己", e.user, `select * from profiles`, 1},
 		{"不能直接新建会话", e.user, `insert into conversations (user_id, model) values ('` + e.user + `','gpt-4.1')`, -1},
 		{"不能替他人建会话", e.user, `insert into conversations (user_id, model) values ('` + e.admin + `','gpt-4.1')`, -1},

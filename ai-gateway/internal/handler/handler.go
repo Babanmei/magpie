@@ -85,6 +85,9 @@ func (s *Server) Router() *gin.Engine {
 	v1.GET("/me/usage", s.myUsage)
 	v1.GET("/me/wallet", s.myWallet)
 	v1.GET("/me/contributions", s.myContributions)
+	v1.POST("/me/contributions", s.createContribution)
+	v1.PATCH("/me/contributions/:id", s.updateContribution)
+	v1.DELETE("/me/contributions/:id", s.deleteContribution)
 	v1.GET("/conversations", s.conversations)
 	v1.POST("/conversations", s.createConversation)
 	v1.GET("/conversations/:id/messages", s.conversationMessages)
@@ -95,7 +98,7 @@ func (s *Server) Router() *gin.Engine {
 	v1.POST("/chat/stream", s.chatStream)
 	v1.POST("/chat/requests/:id/cancel", s.cancelChat)
 
-	a := v1.Group("/admin", requireAdmin)
+	a := v1.Group("/admin", s.requireAdmin)
 	a.GET("/usage", s.adminUsage)
 	a.GET("/keys", s.listKeys)
 	a.POST("/keys", s.createKey)
@@ -118,7 +121,7 @@ func (s *Server) Router() *gin.Engine {
 	a.GET("/contributions", s.adminContributions)
 	a.GET("/revenue", s.adminRevenue)
 
-	owner := v1.Group("/admin", requireAdmin, s.requireOwner)
+	owner := v1.Group("/admin", s.requireAdmin, s.requireOwner)
 	owner.GET("/payments", s.adminPayments)
 	owner.POST("/payments", s.createPayment)
 	owner.POST("/payments/:id/complete", s.completePayment)
@@ -184,12 +187,20 @@ func (s *Server) requireActive(c *gin.Context) {
 		fail(c, http.StatusForbidden, "account_inactive", "账号尚未开通，请联系管理员")
 		return
 	}
-	p.IsOwner = s.cfg.OwnerEmail != "" && strings.EqualFold(p.Email, s.cfg.OwnerEmail)
-	c.Set(profileKey, p)
+	c.Set(profileKey, s.presentProfile(p))
 }
 
-func requireAdmin(c *gin.Context) {
-	if profile(c).Role != "admin" {
-		fail(c, http.StatusForbidden, "forbidden", "需要管理员权限")
+// presentProfile 只由 OWNER_EMAIL 身份授予完整管理员；legacy role=admin 不再授权。
+func (s *Server) presentProfile(p db.Profile) db.Profile {
+	p.IsOwner = s.cfg.OwnerEmail != "" && strings.EqualFold(p.Email, s.cfg.OwnerEmail)
+	if !p.IsOwner && p.Role == "admin" {
+		p.Role = "member"
+	}
+	return p
+}
+
+func (s *Server) requireAdmin(c *gin.Context) {
+	if !profile(c).IsOwner {
+		fail(c, http.StatusForbidden, "forbidden", "只有 OWNER_EMAIL 指定的总管理员可以执行此操作")
 	}
 }

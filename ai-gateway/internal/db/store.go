@@ -87,7 +87,7 @@ func (s *Store) Profiles(ctx context.Context) ([]Profile, error) {
 
 type ProfilePatch struct {
 	IsActive *bool   `json:"is_active"`
-	Role     *string `json:"role" binding:"omitempty,oneof=admin member"`
+	Role     *string `json:"role" binding:"omitempty,oneof=member contributor"`
 	Limit    *int64  `json:"monthly_token_limit" binding:"omitempty,min=0"`
 }
 

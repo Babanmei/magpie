@@ -31,9 +31,9 @@ export function Console() {
           <NavLink end to="/console">我的用量</NavLink>
           <NavLink to="/console/keys">我的 API Key</NavLink>
           <NavLink to="/console/wallet">我的 RMB 钱包</NavLink>
-          <NavLink to="/console/contributions">我的贡献</NavLink>
+          <NavLink to="/console/contributions">我要贡献 Tokens</NavLink>
           <Link to="/docs">接入文档</Link>
-          {me.role === 'admin' && <>
+          {me.is_owner && <>
             <h2>管理</h2>
             <NavLink to="/console/admin" end>团队总览</NavLink>
             <NavLink to="/console/admin/members">成员与邀请</NavLink>
@@ -54,7 +54,7 @@ export function Console() {
           <Route path="keys" element={<Keys />} />
           <Route path="wallet" element={<WalletPage />} />
           <Route path="contributions" element={<MyContributions />} />
-          {me.role === 'admin' && <Route path="admin">
+          {me.is_owner && <Route path="admin">
             <Route index element={<Overview />} />
             <Route path="members" element={<Members me={me} />} />
             <Route path="provider-keys" element={<ProviderKeys />} />

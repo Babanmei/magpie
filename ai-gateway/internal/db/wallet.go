@@ -152,6 +152,8 @@ type ContributionKey struct {
 	AllowedModels     []string `json:"allowed_models"`
 	MonthlyTokenLimit *int64   `json:"monthly_token_limit"`
 	RevenueShareBP    int      `json:"revenue_share_bp"`
+	BaseURL           *string  `json:"base_url"`
+	OpenAIAPI         string   `json:"openai_api"`
 	UsedTokens        int64    `json:"tokens_used_month"`
 	ChargeCNY         int64    `json:"charge_cny_fen"`
 	PendingCNY        int64    `json:"pending_cny_fen"`
@@ -167,30 +169,51 @@ type ContributionUser struct {
 	RevenueShareCNY int64  `json:"revenue_share_cny_fen"`
 }
 
+// ContributionUserTotal 是跨账月的累计统计，独立于原有的本月 users 字段。
+type ContributionUserTotal struct {
+	UserID             string `json:"user_id"`
+	Email              string `json:"email"`
+	TotalChargedTokens int64  `json:"total_charged_tokens"`
+	TotalChargeCNY     int64  `json:"total_charge_cny_fen"`
+}
+
 type Contributions struct {
-	Keys  []ContributionKey  `json:"keys"`
-	Users []ContributionUser `json:"users"`
+	Keys       []ContributionKey       `json:"keys"`
+	Users      []ContributionUser      `json:"users"`
+	TotalUsers []ContributionUserTotal `json:"total_users"`
+}
+
+const contributionKeyCols = `k.id::text, k.provider, k.label, k.key_hint, k.status, coalesce(k.owner_id::text,''),
+	coalesce((select email from public.profiles p where p.id = k.owner_id),''), k.allowed_models, k.monthly_token_limit, k.revenue_share_bp,
+	k.base_url, k.openai_api,
+	coalesce((select sum(u.charged_tokens) from public.usage_logs u
+		where u.provider_key_id = k.id and u.billing_month = public.current_billing_month()),0)::bigint,
+	coalesce((select sum(u.charge_cny_fen) from public.usage_logs u
+		where u.provider_key_id = k.id and u.billing_month = public.current_billing_month()),0)::bigint,
+	coalesce((select sum(r.amount_cny_fen) from public.revenue_shares r
+		where r.provider_key_id = k.id and r.status = 'pending'),0)::bigint,
+	coalesce((select sum(r.amount_cny_fen) from public.revenue_shares r
+		where r.provider_key_id = k.id and r.status = 'paid'),0)::bigint`
+
+// ContributionKeyByID 只返回归属给 ownerID 的 Key；其他用户的 Key 返回 ErrNotFound。
+func (s *Store) ContributionKeyByID(ctx context.Context, ownerID, id string) (ContributionKey, error) {
+	rows, _ := s.pool.Query(ctx, `select `+contributionKeyCols+` from public.provider_keys k
+		where k.id = $1 and k.owner_id = $2::uuid`, id, ownerID)
+	k, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[ContributionKey])
+	return k, mapErr(err)
 }
 
 // Contributions ownerID 为空表示管理员查看全部贡献 Key。
 func (s *Store) Contributions(ctx context.Context, ownerID string) (Contributions, error) {
 	var out Contributions
-	rows, _ := s.pool.Query(ctx, `select k.id::text, k.provider, k.label, k.key_hint, k.status, coalesce(k.owner_id::text,''),
-		coalesce((select email from public.profiles p where p.id = k.owner_id),''), k.allowed_models, k.monthly_token_limit, k.revenue_share_bp,
-		coalesce((select sum(u.charged_tokens) from public.usage_logs u
-			where u.provider_key_id = k.id and u.billing_month = public.current_billing_month()),0)::bigint,
-		coalesce((select sum(u.charge_cny_fen) from public.usage_logs u
-			where u.provider_key_id = k.id and u.billing_month = public.current_billing_month()),0)::bigint,
-		coalesce((select sum(r.amount_cny_fen) from public.revenue_shares r
-			where r.provider_key_id = k.id and r.status = 'pending'),0)::bigint,
-		coalesce((select sum(r.amount_cny_fen) from public.revenue_shares r
-			where r.provider_key_id = k.id and r.status = 'paid'),0)::bigint
-		from public.provider_keys k where k.owner_id is not null and ($1 = '' or k.owner_id = $1::uuid)
+	rows, _ := s.pool.Query(ctx, `select `+contributionKeyCols+` from public.provider_keys k
+		where k.owner_id is not null and ($1 = '' or k.owner_id = $1::uuid)
 		order by k.created_at desc`, ownerID)
 	keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ContributionKey])
 	if err != nil {
 		return out, err
 	}
+	// users 保持原有“当前账月”语义，供管理员分成页面和旧客户端使用。
 	rows, _ = s.pool.Query(ctx, `select coalesce(u.user_id::text,''), u.user_email, count(*),
 		coalesce(sum(u.charged_tokens),0)::bigint, coalesce(sum(u.charge_cny_fen),0)::bigint,
 		coalesce(sum(u.revenue_share_cny_fen),0)::bigint
@@ -202,6 +225,16 @@ func (s *Store) Contributions(ctx context.Context, ownerID string) (Contribution
 	if err != nil {
 		return out, err
 	}
+	// total_users 额外提供跨账月的每用户累计 Token 和费用。
+	rows, _ = s.pool.Query(ctx, `select coalesce(u.user_id::text,''), u.user_email,
+		coalesce(sum(u.charged_tokens),0)::bigint, coalesce(sum(u.charge_cny_fen),0)::bigint
+		from public.usage_logs u join public.provider_keys k on k.id = u.provider_key_id
+		where k.owner_id is not null and ($1 = '' or k.owner_id = $1::uuid)
+		group by u.user_id, u.user_email order by sum(u.charge_cny_fen) desc, u.user_email`, ownerID)
+	totalUsers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ContributionUserTotal])
+	if err != nil {
+		return out, err
+	}
 	out.Keys = keys
 	if out.Keys == nil {
 		out.Keys = []ContributionKey{}
@@ -210,7 +243,105 @@ func (s *Store) Contributions(ctx context.Context, ownerID string) (Contribution
 	if out.Users == nil {
 		out.Users = []ContributionUser{}
 	}
+	out.TotalUsers = totalUsers
+	if out.TotalUsers == nil {
+		out.TotalUsers = []ContributionUserTotal{}
+	}
 	return out, nil
+}
+
+// CreateContributionKey 在写入 Key 时自动把 member 升级为限定 contributor；
+// 已有的 admin 角色不会被降低，其他角色字段也不会由客户端决定。
+func (s *Store) CreateContributionKey(ctx context.Context, k KeyInfo, encrypted string) (ContributionKey, error) {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var role string
+		if err := tx.QueryRow(ctx, `select role from public.profiles where id = $1 and is_active for update`, k.OwnerID).Scan(&role); err != nil {
+			return mapErr(err)
+		}
+		_, err := tx.Exec(ctx, `insert into public.provider_keys
+			(id, provider, label, api_key_encrypted, key_hint, base_url, proxy_url, openai_api, priority, weight, rpm_limit,
+			 owner_id, allowed_models, monthly_token_limit, revenue_share_bp)
+			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,$13,$14,$15)`,
+			k.ID, k.Provider, k.Label, encrypted, k.KeyHint, k.BaseURL, k.ProxyURL, k.OpenAIAPI, k.Priority, k.Weight, k.RPMLimit,
+			k.OwnerID, k.AllowedModels, k.MonthlyTokenLimit, k.RevenueShareBP)
+		if err != nil {
+			return mapErr(err)
+		}
+		if role == "member" {
+			_, err = tx.Exec(ctx, `update public.profiles set role = 'contributor' where id = $1 and role = 'member'`, k.OwnerID)
+		}
+		return err
+	})
+	if err != nil {
+		return ContributionKey{}, err
+	}
+	return s.ContributionKeyByID(ctx, k.OwnerID, k.ID)
+}
+
+// ContributionKeyPatch 只包含贡献者本人可以修改的字段；Encrypted 为 nil 表示保留原 Key。
+type ContributionKeyPatch struct {
+	Label             *string
+	Status            *string
+	AllowedModels     *[]string
+	MonthlyTokenLimit *int64
+	Encrypted         *string
+	KeyHint           *string
+	BaseURL           *string
+	OpenAIAPI         *string
+}
+
+// UpdateContributionKey 的 WHERE 同时约束 id 和 owner_id，防止越权修改他人 Key。
+func (s *Store) UpdateContributionKey(ctx context.Context, ownerID, id string, p ContributionKeyPatch) (ContributionKey, error) {
+	var models any
+	if p.AllowedModels != nil {
+		models = *p.AllowedModels
+	}
+	var encrypted, hint any
+	if p.Encrypted != nil {
+		encrypted = *p.Encrypted
+		if p.KeyHint != nil {
+			hint = *p.KeyHint
+		}
+	}
+	tag, err := s.pool.Exec(ctx, `update public.provider_keys k set
+		label = coalesce($3, k.label), status = coalesce($4, k.status),
+		allowed_models = case when $5::text[] is null then k.allowed_models else $5::text[] end,
+		monthly_token_limit = case when $6::bigint is null then k.monthly_token_limit else $6::bigint end,
+		api_key_encrypted = case when $7::text is null then k.api_key_encrypted else $7::text end,
+		key_hint = case when $8::text is null then k.key_hint else $8::text end,
+		base_url = case when $9::text is null then k.base_url else nullif($9, '') end,
+		openai_api = coalesce($10, k.openai_api),
+		cooldown_until = case when $4 = 'active' and (k.status <> 'active' or $7::text is not null) then null else k.cooldown_until end,
+		last_error = case when $4 = 'active' and (k.status <> 'active' or $7::text is not null) then null else k.last_error end
+		where k.id = $1 and k.owner_id = $2::uuid`, id, ownerID, p.Label, p.Status, models, p.MonthlyTokenLimit, encrypted, hint, p.BaseURL, p.OpenAIAPI)
+	if err != nil {
+		return ContributionKey{}, mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ContributionKey{}, ErrNotFound
+	}
+	return s.ContributionKeyByID(ctx, ownerID, id)
+}
+
+// DeleteContributionKey 删除本人 Key；最后一把贡献 Key 被删除后恢复 member，admin 保持不变。
+func (s *Store) DeleteContributionKey(ctx context.Context, ownerID, id string) (name string, err error) {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var role string
+		if err := tx.QueryRow(ctx, `select role from public.profiles where id = $1 for update`, ownerID).Scan(&role); err != nil {
+			return mapErr(err)
+		}
+		if err := tx.QueryRow(ctx, `delete from public.provider_keys where id = $1 and owner_id = $2::uuid
+			returning provider || ' / ' || label`, id, ownerID).Scan(&name); err != nil {
+			return mapErr(err)
+		}
+		if role == "contributor" {
+			_, err := tx.Exec(ctx, `update public.profiles set role = 'member' where id = $1 and role = 'contributor'
+				and not exists (select 1 from public.provider_keys k where k.owner_id = $1::uuid)`, ownerID)
+			return err
+		}
+		return nil
+	})
+	return name, err
 }
 
 type RevenueSummary struct {

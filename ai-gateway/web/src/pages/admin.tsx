@@ -106,7 +106,7 @@ export function Members({ me }: { me: Profile }) {
         <h2>等待接受的邀请</h2>
         <Table head={['邮箱', '角色', '额度', '邀请人', '邀请时间', '']} empty="">
           {data.pending.map((i) => (
-            <tr key={i.email}><td>{i.email}</td><td>{i.role === 'admin' ? '管理员' : '成员'}</td><td>{num(i.monthly_token_limit)}</td><td>{i.invited_by}</td><td>{time(i.created_at)}</td>
+            <tr key={i.email}><td>{i.email}</td><td>成员</td><td>{num(i.monthly_token_limit)}</td><td>{i.invited_by}</td><td>{time(i.created_at)}</td>
               <td className="row-actions"><button onClick={() => setInviting(i)}>重新邀请</button><button onClick={() => setRevoke(i)}>撤销</button></td></tr>
           ))}
         </Table>
@@ -116,7 +116,7 @@ export function Members({ me }: { me: Profile }) {
         {data.users.map((u) => (
           <tr key={u.id}>
             <td><b>{u.display_name || u.email}</b><small>{u.email}</small></td>
-            <td>{u.role === 'admin' ? '管理员' : '成员'}</td>
+            <td>{u.is_owner ? '超级管理员' : u.role === 'contributor' ? '限定贡献者' : '成员'}</td>
             <td>{u.is_active ? <Tag tone="ok">已开通</Tag> : <Tag tone="warn">未开通</Tag>}</td>
             <td><Meter value={u.tokens_used_month} max={u.monthly_token_limit} label={`${u.email} 的额度使用比例`} /><small>{num(u.tokens_used_month)} / {num(u.monthly_token_limit)}</small></td>
             <td className="row-actions"><button onClick={() => setEdit(u)}>{u.is_active ? '编辑' : '开通'}</button></td>
@@ -125,16 +125,22 @@ export function Members({ me }: { me: Profile }) {
       </Table>
       {edit && (
         <Dialog title={edit.email} submit="保存" onClose={() => setEdit(undefined)} onSubmit={async (f) => {
+          const role = String(f.get('role') ?? '');
           await api(`/admin/users/${edit.id}`, 'PATCH', {
-            monthly_token_limit: Number(f.get('limit')), ...(edit.id !== me.id && { is_active: f.get('active') === 'on', role: f.get('role') }),
+            monthly_token_limit: Number(f.get('limit')), ...(edit.id !== me.id && {
+              is_active: f.get('active') === 'on', ...(role === edit.role ? {} : { role }),
+            }),
           });
           setEdit(undefined);
           reload();
         }}>
           <Check name="active" label="允许使用" defaultChecked disabled={edit.id === me.id} />
-          <Field label="角色"><select name="role" defaultValue={edit.role} disabled={edit.id === me.id}><option value="member">成员</option><option value="admin">管理员</option></select></Field>
+          <Field label="角色"><select name="role" defaultValue={edit.role} disabled={edit.id === me.id}>
+            {edit.is_owner && <option value={edit.role}>{edit.role === 'admin' ? '超级管理员' : '超级管理员（环境配置）'}</option>}
+            <option value="member">成员</option><option value="contributor">限定贡献者</option>
+          </select></Field>
           <Field label="每月 Token 额度"><input name="limit" type="number" min={0} defaultValue={edit.monthly_token_limit} required /></Field>
-          {edit.id === me.id && <p className="hint">不能停用自己或取消自己的管理员权限。</p>}
+          {edit.id === me.id && <p className="hint">不能停用自己或修改自己的角色；超级管理员角色由环境配置。</p>}
         </Dialog>
       )}
       {inviting && (
@@ -147,7 +153,7 @@ export function Members({ me }: { me: Profile }) {
         }}>
           <Field label="邮箱"><input name="email" type="email" defaultValue={inviting.email} readOnly={!!inviting.email} required autoFocus /></Field>
           <div className="two">
-            <Field label="角色"><select name="role" defaultValue={inviting.role ?? 'member'}><option value="member">成员</option><option value="admin">管理员</option></select></Field>
+            <Field label="角色"><select name="role" defaultValue={inviting.role === 'admin' ? 'member' : inviting.role ?? 'member'}><option value="member">成员</option></select></Field>
             <Field label="每月 Token 额度"><input name="limit" type="number" min={0} defaultValue={inviting.monthly_token_limit ?? 5_000_000} required /></Field>
           </div>
           <Check name="send" label="由 Supabase 发送邀请邮件" />
