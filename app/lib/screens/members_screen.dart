@@ -20,7 +20,7 @@ class MembersScreen extends ConsumerWidget {
 
     Future<void> onMenu(String action, Profile u) async {
       if (action == 'role') {
-        await patch(u, {'role': u.role == 'admin' ? 'member' : 'admin'});
+        await patch(u, {'role': u.role == 'member' ? 'contributor' : 'member'});
         return;
       }
       final v = await promptText(context, '每月 Token 额度', '${u.limit}', keyboard: TextInputType.number);
@@ -41,7 +41,7 @@ class MembersScreen extends ConsumerWidget {
             data: (list) => ListView(children: [
               for (final u in list)
                 ListTile(
-                  title: Text(u.role == 'admin' ? '${u.email}（管理员）' : u.email),
+                  title: Text(u.isOwner ? '${u.email}（超级管理员）' : u.role == 'contributor' ? '${u.email}（限定贡献者）' : u.email),
                   subtitle: Text('${u.isActive ? '已开通' : '未开通'}  ·  已用 ${u.used} / ${u.limit}'),
                   trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                     Switch(value: u.isActive, onChanged: (v) => patch(u, {'is_active': v})),
@@ -49,7 +49,11 @@ class MembersScreen extends ConsumerWidget {
                       onSelected: (a) => onMenu(a, u),
                       itemBuilder: (_) => [
                         const PopupMenuItem(value: 'limit', child: Text('调整额度')),
-                        PopupMenuItem(value: 'role', child: Text(u.role == 'admin' ? '取消管理员' : '设为管理员')),
+                        PopupMenuItem(
+                          value: 'role',
+                          enabled: !u.isOwner,
+                          child: Text(u.isOwner ? '超级管理员角色由环境配置' : u.role == 'member' ? '设为限定贡献者' : '设为成员'),
+                        ),
                       ],
                     ),
                   ]),

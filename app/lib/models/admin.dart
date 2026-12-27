@@ -33,7 +33,7 @@ class Profile {
   final int balanceFen;
   final bool isOwner;
 
-  bool get isAdmin => isActive && role == 'admin';
+  bool get isAdmin => isActive && isOwner;
 }
 
 /// Key 池条目；服务端不会返回明文或密文，只有末 4 位。

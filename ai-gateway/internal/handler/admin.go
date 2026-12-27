@@ -253,6 +253,9 @@ func (s *Server) listUsers(c *gin.Context) {
 		failErr(c, err)
 		return
 	}
+	for i := range ps {
+		ps[i] = s.presentProfile(ps[i])
+	}
 	c.JSON(http.StatusOK, gin.H{"users": ps})
 }
 
@@ -262,8 +265,8 @@ func (s *Server) patchUser(c *gin.Context) {
 	if !ok || !bind(c, &r) {
 		return
 	}
-	if id == profile(c).ID && ((r.IsActive != nil && !*r.IsActive) || (r.Role != nil && *r.Role != "admin")) {
-		fail(c, http.StatusBadRequest, "self_lockout", "不能停用自己或取消自己的管理员权限")
+	if id == profile(c).ID && ((r.IsActive != nil && !*r.IsActive) || r.Role != nil) {
+		fail(c, http.StatusBadRequest, "self_lockout", "不能停用自己或修改自己的角色")
 		return
 	}
 	p, err := s.store.PatchProfile(c.Request.Context(), id, r)
@@ -272,7 +275,7 @@ func (s *Server) patchUser(c *gin.Context) {
 		return
 	}
 	s.audit(c, "user.update", p.Email, r)
-	c.JSON(http.StatusOK, p)
+	c.JSON(http.StatusOK, s.presentProfile(p))
 }
 
 func (s *Server) adminModels(c *gin.Context) {

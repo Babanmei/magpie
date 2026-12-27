@@ -15,11 +15,11 @@
 | `deploy/` | Docker Compose 与 Nginx 配置 |
 
 1. **数据库**：按 2.4 节执行迁移；生产前先备份并确认历史聊天清理范围。
-2. **首个管理员**：系统里还没有成员时允许注册。在官网或客户端注册并完成邮箱验证，然后在 SQL Editor 执行：
+2. **首个超级管理员**：在网关环境变量中设置 `OWNER_EMAIL=你的邮箱`。系统里还没有成员时允许注册；在官网或客户端注册并完成邮箱验证后，在 SQL Editor 执行：
    ```sql
-   update public.profiles set is_active = true, role = 'admin' where email = '你的邮箱';
+   update public.profiles set is_active = true where email = '你的邮箱';
    ```
-   之后的成员由管理员在后台“成员与邀请”页邀请或开通。公开注册默认关闭，可在同一页打开。
+   完整 admin 仅由 `OWNER_EMAIL` 身份授予，数据库中的 legacy `role='admin'` 不再授权。之后的成员由超级管理员在后台“成员与邀请”页邀请或开通；公开注册默认关闭，可在同一页打开。
 3. **网关**：
    ```bash
    cd ai-gateway
@@ -38,7 +38,7 @@
    - macOS 需在两个 `*.entitlements` 中加入 `com.apple.security.network.client` 和 `com.apple.security.files.user-selected.read-write`。
    - Web 需把页面来源加入网关的 `ALLOWED_ORIGINS`，例如 `flutter run -d chrome --web-port 3000` 对应 `http://localhost:3000`。
    打开 `http://localhost:8080` 即是官网。官网登录需要填写 `SUPABASE_PUBLISHABLE_KEY`。改前端时可另开终端运行 `cd web && npm run dev`，接口会转发到 8080 端口。
-5. 管理员登录后，在后台“厂商 Key”页录入 Key，即可开始对话。
+5. 超级管理员登录后，在后台“厂商 Key”页录入 Key，即可开始对话。
 6. **接入其他软件**：在官网“我的 API Key”创建 Key，Base URL 填 `https://你的域名/v1`。各软件的填法见官网 `/docs`。
 
 **测试**：`cd ai-gateway && TEST_DATABASE_URL=postgres://... go test ./...`（需要可建库的 PostgreSQL 17，不设置则跳过端到端测试；OpenAI SDK 测试需先在 `internal/handler/testdata/sdk` 执行 `npm ci`）；`cd app && flutter test`。
@@ -79,10 +79,12 @@
 2. **计账权收归服务端**：客户端不可写 `usage_logs` 或修改 `profiles.tokens_used_month`，所有 Token 消耗均以各厂商 API 响应的 `usage` 为准。
 3. **默认最小权限**：所有业务表开启 RLS 并显式收回默认 GRANT；`provider_keys` 对任何客户端角色都不可见。
 4. **默认不开通**：新注册账号 `is_active = false`，管理员开通后才能使用。
-5. **聊天内容私有**：管理员只能看用量流水，不能通过客户端读取成员的聊天内容。
+5. **聊天内容私有**：超级管理员只能通过网关看用量流水，不能通过客户端读取成员的聊天内容。
 6. **不信任客户端输入**：网关连接会绕过 RLS，因此附件路径、会话归属、工具调用 ID 都在服务端逐一校验。
 7. **聊天内容与附件加密**：会话标题/系统提示、消息正文/附件/工具调用和结果使用 AES-GCM 密文；数据库明文字段清空，附件由网关加密后写入 Storage。
 8. **上游错误脱敏**：贡献 Key 只保存固定的错误类别和 HTTP 状态，原始厂商报文既不持久化也不返回给客户端。
+9. **限定贡献者**：Web “我要贡献 Tokens”只创建、编辑和删除 `owner_id = 当前用户` 的 Key；首次贡献把 `member` 自动变为 `contributor`，不能获得全站管理权限。
+10. **完整 admin 唯一**：只有 `OWNER_EMAIL` 指定的超级管理员可访问 `/admin/*`；直接 Supabase 客户端没有 admin 全表读权，贡献者的成员/Token/费用统计只通过网关按本人 Key 聚合返回。
 
 ---
 
@@ -94,9 +96,9 @@
 
 | 表 | 说明 |
 | :--- | :--- |
-| `profiles` | 成员档案、配额与 RMB 余额。`tokens_used_month` 只对 `billing_month` 有效，跨月由网关惰性重置 |
+| `profiles` | 成员档案、配额与 RMB 余额。`role` 支持 `member` / `contributor` 及 legacy `admin` 标签，但完整权限只由 `OWNER_EMAIL` 身份授予；`tokens_used_month` 只对 `billing_month` 有效，跨月由网关惰性重置 |
 | `model_pricing` | 模型、能力、上下文窗口与人民币定价。四项 CNY 价格必须显式填写才能调用；旧 USD 字段只保留历史账单 |
-| `provider_keys` | 加密的平台 Key / 贡献者 Key。贡献者可指定 `owner_id`、允许模型、月 Token 上限和分成比例 |
+| `provider_keys` | 加密的平台 Key / 贡献者 Key。贡献者只能管理本人 `owner_id` 的 Key、允许模型和月 Token 上限；分成比例及代理地址由完整管理员维护 |
 | `conversations` | 加密会话；`title_encrypted` / `system_prompt_encrypted` 保存密文，旧明文字段清空 |
 | `messages` | 加密的统一消息结构。按 `seq` 排序；正文、附件、工具调用和结果均有独立密文字段 |
 | `chat_requests` | 每次生成一行，同时充当幂等键、会话互斥锁、Token 与 RMB 预占 |
@@ -121,12 +123,12 @@
 
 | 表 | 客户端权限 |
 | :--- | :--- |
-| `profiles` | 读自己（admin 读全部）；只能改自己的 `display_name` |
+| `profiles` | 只读自己；只能改自己的 `display_name`，完整管理经网关访问 |
 | `model_pricing` | 已开通成员读启用的模型 |
 | `provider_keys`、`app_settings`、`invitations`、`api_keys`、`audit_logs` | 无，只由网关访问 |
 | `conversations`、`messages` | 已向 `anon` / `authenticated` 收回直接表权限；只能经网关按本人归属访问 |
 | `chat_requests` | 保留既有本人只读 RLS；Flutter 通过网关的 running 状态接口使用 |
-| `usage_logs` | 本人只读（admin 读全部）；迁移不删除历史账单 |
+| `usage_logs` | 只读自己；贡献者的跨用户聚合统计只能经网关按本人 Key 返回，迁移不删除历史账单 |
 | `payment_orders`、`wallet_transactions`、`revenue_shares` | 无客户端直接权限，只由网关访问 |
 
 ### 2.3 附件存储（`*_storage.sql`）
@@ -144,6 +146,8 @@ psql "$DATABASE_URL" -f supabase/seed.sql   # 示例模型，价格请自行核�
 也可以在 SQL Editor 中按文件名顺序依次执行。
 
 > **迁移前请先备份并确认清理范围**：`20261226000000_wallet_contributors_secure_content.sql` 会清除历史 `conversations` / `messages`、聊天附件及工具内容，并清空历史 `provider_keys.last_error`；账号、贡献 Key、成员 API Key、`chat_requests` 和 `usage_logs` 账单保留，账单中的会话/消息外键会置空。该迁移只应按 Supabase 迁移流程执行一次，不要在生产库上重复执行或重复 seed。
+>
+> `20261227000000_super_admin_only.sql` 会收回直接客户端的 admin RLS 旁路，并将 admin 邀请记录降为 member；`20261227000001_contributor_role.sql` 只扩展 `profiles.role` 的校验以支持 contributor。两条迁移也应按正常迁移流程备份并执行一次，不要手动重复应用。
 
 **注册控制**由 `handle_new_user()` 触发器执行：开关关闭时，只有受邀邮箱能创建账号，直接调用 Supabase 注册接口也会被拒绝。因此 Supabase 自带的“Allow new users to sign up”需保持开启，否则后台的开关打开后也无法注册。
 
@@ -267,29 +271,30 @@ type LLMProvider interface {
 | `GET` / `POST` / `PUT` / `DELETE` | `/v1/me/api-keys[/:id]` | Bearer JWT | 管理本人的 API Key，完整 Key 只在创建时返回一次 |
 | `GET` | `/v1/me/usage` | Bearer JWT | 获取本人当月总消耗及按模型分布 |
 | `GET` | `/v1/me/wallet` | Bearer JWT | RMB 可用/已结算余额、预占与钱包流水 |
-| `GET` | `/v1/me/contributions` | Bearer JWT | 本人贡献 Key、月用量和分成汇总 |
+| `GET` / `POST` | `/v1/me/contributions` | Bearer JWT | 查看本人 Key、本月 `users` 和跨账月 `total_users`（成员累计 Token/费用），或创建本人贡献 Key |
+| `PATCH` / `DELETE` | `/v1/me/contributions/:id` | Bearer JWT | 仅管理 `owner_id = 本人` 的 Key；不能修改他人 Key 或全站字段 |
 | `GET` / `POST` | `/v1/conversations` | Bearer JWT | 列出或创建加密会话（创建时模型必须已配置价格） |
 | `GET` | `/v1/conversations/:id/messages` | Bearer JWT | 读取本人会话的解密消息 |
 | `GET` | `/v1/conversations/:id/running` | Bearer JWT | 查询本人会话是否仍在生成 |
 | `PATCH` / `DELETE` | `/v1/conversations/:id` | Bearer JWT | 更新标题/模型/系统提示或删除会话及附件 |
 | `POST` | `/v1/conversations/:id/attachments` | Bearer JWT | 上传并加密附件，仅接受图片/PDF |
-| `GET` | `/v1/admin/usage?month=YYYY-MM` | Bearer JWT (`admin`) | 按成员、模型、Provider 汇总全队用量与成本 |
-| `GET` | `/v1/admin/contributions`、`/v1/admin/revenue` | Bearer JWT (`admin`) | 查看全部贡献 Key 和按月分成汇总 |
-| `POST` | `/v1/admin/revenue/settle` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 将已结束账月的 pending 分成标记为已结算，不伪造转账 |
-| `GET` / `POST` | `/v1/admin/payments` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 查看或新建微信 RMB mock 订单 |
-| `POST` | `/v1/admin/payments/:id/complete`、`/cancel` | Bearer JWT (`admin` + `OWNER_EMAIL`) | 手动完成幂等入账或取消 mock 订单 |
-| `POST` | `/v1/admin/keys` | Bearer JWT (`admin`) | 新增/加密写入某厂商 API Key 并刷新内存 Key 池 |
-| `GET` | `/v1/admin/keys` | Bearer JWT (`admin`) | Key 列表与冷却状态，不含密钥 |
-| `PATCH` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 启用/禁用 Key、调整权重或代理地址；设为 `active` 会清除冷却 |
-| `DELETE` | `/v1/admin/keys/:id` | Bearer JWT (`admin`) | 删除 Key，历史账目保留 |
-| `POST` | `/v1/admin/keys/refresh` | Bearer JWT (`admin`) | 立即从数据库刷新 Key 池 |
-| `GET` / `PATCH` | `/v1/admin/users`、`/v1/admin/users/:id` | Bearer JWT (`admin`) | 成员列表；开通、额度、角色 |
-| `GET` / `PUT` | `/v1/admin/models`、`/v1/admin/models/:model` | Bearer JWT (`admin`) | 模型与定价管理 |
-| `GET` / `PATCH` | `/v1/admin/api-keys[/:id]` | Bearer JWT (`admin`) | 查看、停用全员的 API Key，看不到完整 Key |
-| `GET` / `PATCH` | `/v1/admin/settings` | Bearer JWT (`admin`) | 公开注册开关 |
-| `GET` / `POST` / `DELETE` | `/v1/admin/invitations[/:email]` | Bearer JWT (`admin`) | 邀请成员、撤销邀请 |
-| `GET` | `/v1/admin/audit-logs?before=` | Bearer JWT (`admin`) | 操作日志，每页 50 条 |
-| `GET` | `/v1/admin/usage/export?month=YYYY-MM` | Bearer JWT (`admin`) | 导出 CSV 明细 |
+| `GET` | `/v1/admin/usage?month=YYYY-MM` | Bearer JWT (`OWNER_EMAIL`) | 按成员、模型、Provider 汇总全队用量与成本 |
+| `GET` | `/v1/admin/contributions`、`/v1/admin/revenue` | Bearer JWT (`OWNER_EMAIL`) | 查看全部贡献 Key 和按月分成汇总 |
+| `POST` | `/v1/admin/revenue/settle` | Bearer JWT (`OWNER_EMAIL`) | 将已结束账月的 pending 分成标记为已结算，不伪造转账 |
+| `GET` / `POST` | `/v1/admin/payments` | Bearer JWT (`OWNER_EMAIL`) | 查看或新建微信 RMB mock 订单 |
+| `POST` | `/v1/admin/payments/:id/complete`、`/cancel` | Bearer JWT (`OWNER_EMAIL`) | 手动完成幂等入账或取消 mock 订单 |
+| `POST` | `/v1/admin/keys` | Bearer JWT (`OWNER_EMAIL`) | 新增/加密写入某厂商 API Key 并刷新内存 Key 池 |
+| `GET` | `/v1/admin/keys` | Bearer JWT (`OWNER_EMAIL`) | Key 列表与冷却状态，不含密钥 |
+| `PATCH` | `/v1/admin/keys/:id` | Bearer JWT (`OWNER_EMAIL`) | 启用/禁用 Key、调整权重或代理地址；设为 `active` 会清除冷却 |
+| `DELETE` | `/v1/admin/keys/:id` | Bearer JWT (`OWNER_EMAIL`) | 删除 Key，历史账目保留 |
+| `POST` | `/v1/admin/keys/refresh` | Bearer JWT (`OWNER_EMAIL`) | 立即从数据库刷新 Key 池 |
+| `GET` / `PATCH` | `/v1/admin/users`、`/v1/admin/users/:id` | Bearer JWT (`OWNER_EMAIL`) | 成员列表；开通、额度及 member/contributor 角色 |
+| `GET` / `PUT` | `/v1/admin/models`、`/v1/admin/models/:model` | Bearer JWT (`OWNER_EMAIL`) | 模型与定价管理 |
+| `GET` / `PATCH` | `/v1/admin/api-keys[/:id]` | Bearer JWT (`OWNER_EMAIL`) | 查看、停用全员的 API Key，看不到完整 Key |
+| `GET` / `PATCH` | `/v1/admin/settings` | Bearer JWT (`OWNER_EMAIL`) | 公开注册开关 |
+| `GET` / `POST` / `DELETE` | `/v1/admin/invitations[/:email]` | Bearer JWT (`OWNER_EMAIL`) | 邀请 member、撤销邀请 |
+| `GET` | `/v1/admin/audit-logs?before=` | Bearer JWT (`OWNER_EMAIL`) | 操作日志，每页 50 条 |
+| `GET` | `/v1/admin/usage/export?month=YYYY-MM` | Bearer JWT (`OWNER_EMAIL`) | 导出 CSV 明细 |
 | `GET` | `/site/config` | 无 | 官网所需的公开配置 |
 
 #### `POST /v1/chat/stream` 统一请求体示例
@@ -398,8 +403,8 @@ lib/
     ├── chat_screen.dart          # 顶部统一模型选择器 + 侧边栏会话 + 消息流
     ├── usage_screen.dart         # 个人 Token 分布 & 管理员看板
     ├── wallet_screen.dart        # 钱包、贡献、分成与总管理员 mock 充值
-    ├── members_screen.dart       # (仅 admin 可见) 开通成员、调整额度与角色
-    └── admin_keys_screen.dart    # (仅 admin 可见) 管理多家 Key 池与冷却状态
+    ├── members_screen.dart       # (仅超级管理员可见) 开通成员、调整额度与限定角色
+    └── admin_keys_screen.dart    # (仅超级管理员可见) 管理多家 Key 池与冷却状态
 ```
 
 ### 4.2 统一模型选择体验
@@ -447,4 +452,4 @@ curl http://127.0.0.1:8080/health
 - [ ] **多模态与能力拦截**：上传图片/PDF 测试各模型表现；不支持的附件类型能给出清晰提示。
 - [ ] **API Key**：用 Cherry Studio 或 OpenAI SDK 调用三家模型；停用 Key 后立即返回 401。
 - [ ] **注册开关**：关闭时未受邀邮箱无法注册；受邀者打开链接、设置密码后可直接使用。
-- [ ] **精确记账与对账**：生成中断时服务端仍能落库；`admin` 在 `/v1/admin/usage` 能分别按“成员”、“模型”、“Provider”核对总 Token 与费用。
+- [ ] **精确记账与对账**：生成中断时服务端仍能落库；`OWNER_EMAIL` 超级管理员在 `/v1/admin/usage` 能分别按“成员”、“模型”、“Provider”核对总 Token 与费用。

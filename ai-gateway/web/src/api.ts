@@ -7,7 +7,7 @@ export type Site = {
   models: { model: string; display_name: string; provider: string }[];
 };
 export type Profile = {
-  id: string; email: string; display_name: string; role: 'admin' | 'member'; is_active: boolean;
+  id: string; email: string; display_name: string; role: 'admin' | 'member' | 'contributor'; is_active: boolean;
   monthly_token_limit: number; tokens_used_month: number; balance_cny_fen: number; is_owner: boolean;
 };
 export type Model = {
@@ -51,14 +51,18 @@ export type WalletTransaction = {
 };
 export type ContributionKey = {
   id: string; provider: string; label: string; key_hint: string; status: string;
-  owner_id: string; owner_email: string; allowed_models: string[]; monthly_token_limit: number | null; revenue_share_bp: number;
+  owner_id: string; owner_email: string; allowed_models: string[] | null; monthly_token_limit: number | null; revenue_share_bp: number;
+  base_url: string | null; openai_api: string;
   tokens_used_month: number; charge_cny_fen: number; pending_cny_fen: number; paid_cny_fen: number;
 };
 export type ContributionUser = {
   user_id: string; email: string; requests: number; charged_tokens: number;
   charge_cny_fen: number; revenue_share_cny_fen: number;
 };
-export type Contributions = { keys: ContributionKey[]; users: ContributionUser[] };
+export type ContributionUserTotal = {
+  user_id: string; email: string; total_charged_tokens: number; total_charge_cny_fen: number;
+};
+export type Contributions = { keys: ContributionKey[]; users: ContributionUser[]; total_users: ContributionUserTotal[] };
 export type RevenueSummary = {
   owner_id: string; owner_email: string; billing_month: string; pending_cny_fen: number; paid_cny_fen: number;
 };

@@ -182,7 +182,7 @@ func (s *Server) listInvitations(c *gin.Context) {
 func (s *Server) invite(c *gin.Context) {
 	var r struct {
 		Email     string `json:"email" binding:"required"`
-		Role      string `json:"role" binding:"required,oneof=admin member"`
+		Role      string `json:"role" binding:"required,oneof=member"`
 		Limit     *int64 `json:"monthly_token_limit" binding:"required,min=0"`
 		SendEmail bool   `json:"send_email"`
 	}
